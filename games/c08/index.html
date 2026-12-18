@@ -1,0 +1,3268 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ゴブリンのおそうじ当番</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #17111d;
+    touch-action: none;
+    font-family: sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1180;
+  const H = 820;
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  let dpr = 1;
+  let viewScale = 1;
+  let viewX = 0;
+  let viewY = 0;
+  let screenW = W;
+  let screenH = H;
+
+  const PLATE_CENTER_X = 585;
+  const PLATE_CENTER_Y = 612;
+  const PLATE_RADIUS = 112;
+  const WELL_X = 975;
+  const WELL_Y = 572;
+  const SPONGE_HOME_X = 404;
+  const SPONGE_HOME_Y = 698;
+  const MILESTONES = [10, 30, 60];
+
+  const PLATE_PALETTES = [
+    { base: '#faf7f0', inner: '#efe9dc', rim: '#5b8cc7', accent: '#8ab4e8' },
+    { base: '#fff9ef', inner: '#f4ead7', rim: '#d96b52', accent: '#f29f85' },
+    { base: '#f5fbf7', inner: '#e3f1e8', rim: '#4fa87c', accent: '#85cfa9' },
+    { base: '#fcf6fb', inner: '#f0e2ee', rim: '#9b6ab8', accent: '#c59be0' },
+    { base: '#fffdf2', inner: '#f5eed0', rim: '#d69e36', accent: '#f2c86b' },
+    { base: '#fff8e6', inner: '#f6e7bd', rim: '#e0a81e', accent: '#ffe47a', special: true }
+  ];
+
+  const STAIN_COLORS = [
+    '#8b4a2b', '#a85d34', '#c9643b', '#7b3f61',
+    '#6e7d35', '#b8862d', '#944338', '#5e3a24'
+  ];
+
+  const SOCK_DESIGNS = [
+    { bg: '#e85d75', toe: '#fff0f3', stripe: '#ffd166', pattern: 'stripes' },
+    { bg: '#4ea8de', toe: '#e0fbfc', stripe: '#ffbe0b', pattern: 'dots' },
+    { bg: '#52b788', toe: '#d8f3dc', stripe: '#ff758f', pattern: 'stars' },
+    { bg: '#9b5de5', toe: '#f3e8ff', stripe: '#00bbf9', pattern: 'stripes' },
+    { bg: '#f48c06', toe: '#fff3b0', stripe: '#e63946', pattern: 'dots' },
+    { bg: '#43aa8b', toe: '#edf6f9', stripe: '#f9c74f', pattern: 'hearts' },
+    { bg: '#f15bb5', toe: '#ffe5ec', stripe: '#fee440', pattern: 'stars' },
+    { bg: '#577590', toe: '#f8f9fa', stripe: '#f9844a', pattern: 'stripes' },
+    { bg: '#e76f51', toe: '#faedcd', stripe: '#2a9d8f', pattern: 'hearts' },
+    { bg: '#7209b7', toe: '#f8edeb', stripe: '#4cc9f0', pattern: 'dots' }
+  ];
+
+  const FAIRY_THEMES = [
+    { body: '#72efdd', glow: 'rgba(114,239,221,0.38)', wing: '#caf0f8', cheek: '#ff8fab', hat: '#48bfe3' },
+    { body: '#ff9ebb', glow: 'rgba(255,158,187,0.38)', wing: '#ffe5ec', cheek: '#ff5d8f', hat: '#ff7096' },
+    { body: '#ffe169', glow: 'rgba(255,225,105,0.38)', wing: '#fff8d6', cheek: '#ff8fab', hat: '#ffd000' }
+  ];
+
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function rand(min, max) {
+    return min + Math.random() * (max - min);
+  }
+
+  function randInt(min, max) {
+    return Math.floor(rand(min, max + 1));
+  }
+
+  function hypot(dx, dy) {
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function drawRoundRect(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // ==================== PROCEDURAL WEBAUDIO ====================
+  const SoundFX = {
+    ctx: null,
+    master: null,
+    noiseBuf: null,
+    muted: false,
+    lastScrubTime: 0,
+    lastPopTime: 0,
+
+    unlock() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!this.ctx) {
+          this.ctx = new AudioCtx();
+          this.master = this.ctx.createGain();
+          this.master.gain.value = this.muted ? 0 : 0.22;
+          this.master.connect(this.ctx.destination);
+
+          const len = this.ctx.sampleRate * 1.0;
+          this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+          const data = this.noiseBuf.getChannelData(0);
+          let last = 0;
+          for (let i = 0; i < len; i++) {
+            const white = Math.random() * 2 - 1;
+            last = (last + 0.08 * white) / 1.08;
+            data[i] = last * 2.2;
+          }
+        }
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume();
+        }
+      } catch (e) {}
+    },
+
+    setMuted(m) {
+      this.muted = m;
+      if (this.master && this.ctx) {
+        this.master.gain.setTargetAtTime(m ? 0 : 0.22, this.ctx.currentTime, 0.03);
+      }
+    },
+
+    playPop(pitchMult = 1, vol = 0.16) {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastPopTime < 0.028) return;
+      this.lastPopTime = now;
+      try {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        const f0 = 330 * pitchMult * rand(0.92, 1.08);
+        osc.frequency.setValueAtTime(f0, now);
+        osc.frequency.exponentialRampToValueAtTime(f0 * 2.15, now + 0.055);
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(vol, now + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(now);
+        osc.stop(now + 0.07);
+      } catch (e) {}
+    },
+
+    playScrub(speedRatio = 0.6) {
+      if (this.muted || !this.ctx || !this.noiseBuf || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastScrubTime < 0.055) return;
+      this.lastScrubTime = now;
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuf;
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.setValueAtTime(750 + speedRatio * 650, now);
+        filter.Q.value = 2.2;
+
+        const g = this.ctx.createGain();
+        const v = clamp(0.09 + speedRatio * 0.13, 0.06, 0.22);
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(v, now + 0.018);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+
+        src.connect(filter);
+        filter.connect(g);
+        g.connect(this.master);
+        src.start(now, rand(0, 0.7), 0.09);
+
+        if (Math.random() < 0.35) {
+          this.playPop(rand(0.9, 1.35), 0.08);
+        }
+      } catch (e) {}
+    },
+
+    playPlatePick() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(780, now + 0.06);
+        g.gain.setValueAtTime(0.22, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(now);
+        osc.stop(now + 0.095);
+      } catch (e) {}
+    },
+
+    playSparkleClean() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      try {
+        notes.forEach((freq, i) => {
+          const t = now + i * 0.055;
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, t);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.linearRampToValueAtTime(0.2, t + 0.012);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+          osc.connect(g);
+          g.connect(this.master);
+          osc.start(t);
+          osc.stop(t + 0.36);
+        });
+      } catch (e) {}
+    },
+
+    playSplash(vol = 0.24) {
+      if (this.muted || !this.ctx || !this.noiseBuf || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuf;
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(950, now);
+        filter.frequency.exponentialRampToValueAtTime(280, now + 0.28);
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(vol, now + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+        src.connect(filter);
+        filter.connect(g);
+        g.connect(this.master);
+        src.start(now, rand(0, 0.4), 0.34);
+
+        const osc = this.ctx.createOscillator();
+        const og = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(210, now + 0.03);
+        osc.frequency.exponentialRampToValueAtTime(420, now + 0.16);
+        og.gain.setValueAtTime(vol * 0.6, now + 0.03);
+        og.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        osc.connect(og);
+        og.connect(this.master);
+        osc.start(now + 0.03);
+        osc.stop(now + 0.19);
+      } catch (e) {}
+    },
+
+    playCoinBurst(count = 5) {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const pool = [1174.66, 1318.51, 1567.98, 1760.0, 2093.0];
+      try {
+        for (let i = 0; i < count; i++) {
+          const t = now + 0.06 + i * 0.055 + rand(0, 0.018);
+          const f = pool[i % pool.length] * rand(0.985, 1.015);
+          const osc = this.ctx.createOscillator();
+          const osc2 = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'sine';
+          osc2.type = 'triangle';
+          osc.frequency.setValueAtTime(f, t);
+          osc2.frequency.setValueAtTime(f * 1.5, t);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.linearRampToValueAtTime(0.16, t + 0.006);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+          osc.connect(g);
+          osc2.connect(g);
+          g.connect(this.master);
+          osc.start(t);
+          osc2.start(t);
+          osc.stop(t + 0.25);
+          osc2.stop(t + 0.14);
+        }
+      } catch (e) {}
+    },
+
+    playRollClatter() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        for (let i = 0; i < 4; i++) {
+          const t = now + i * 0.09 + rand(0, 0.02);
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(220 + i * 38, t);
+          osc.frequency.exponentialRampToValueAtTime(135, t + 0.07);
+          g.gain.setValueAtTime(0.14, t);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+          osc.connect(g);
+          g.connect(this.master);
+          osc.start(t);
+          osc.stop(t + 0.085);
+        }
+      } catch (e) {}
+    },
+
+    playSockBoing() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(250, now);
+        osc.frequency.exponentialRampToValueAtTime(520, now + 0.11);
+        osc.frequency.exponentialRampToValueAtTime(380, now + 0.22);
+        g.gain.setValueAtTime(0.2, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(now);
+        osc.stop(now + 0.25);
+      } catch (e) {}
+    },
+
+    playSockPin() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        const notes = [587.33, 880];
+        notes.forEach((f, idx) => {
+          const t = now + idx * 0.07;
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(f, t);
+          g.gain.setValueAtTime(0.18, t);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+          osc.connect(g);
+          g.connect(this.master);
+          osc.start(t);
+          osc.stop(t + 0.19);
+        });
+      } catch (e) {}
+    },
+
+    playFairyUnlock() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1318.5];
+      try {
+        scale.forEach((f, i) => {
+          const t = now + i * 0.065;
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(f, t);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.linearRampToValueAtTime(0.18, t + 0.015);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.42);
+          osc.connect(g);
+          g.connect(this.master);
+          osc.start(t);
+          osc.stop(t + 0.45);
+        });
+      } catch (e) {}
+    },
+
+    playYawn() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      try {
+        const osc = this.ctx.createOscillator();
+        const filter = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(270, now);
+        osc.frequency.linearRampToValueAtTime(320, now + 0.35);
+        osc.frequency.exponentialRampToValueAtTime(165, now + 1.25);
+        filter.type = 'lowpass';
+        filter.frequency.value = 600;
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(0.075, now + 0.3);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 1.3);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(this.master);
+        osc.start(now);
+        osc.stop(now + 1.35);
+      } catch (e) {}
+    }
+  };
+
+  // ==================== OFFSCREEN CANVASES ====================
+  const BG_PAD = 220;
+  const bgCanvas = document.createElement('canvas');
+  bgCanvas.width = W + BG_PAD * 2;
+  bgCanvas.height = H + BG_PAD * 2;
+  const bgCtx = bgCanvas.getContext('2d');
+
+  const DIRT_SIZE = 256;
+  const dirtCanvas = document.createElement('canvas');
+  dirtCanvas.width = DIRT_SIZE;
+  dirtCanvas.height = DIRT_SIZE;
+  const dirtCtx = dirtCanvas.getContext('2d');
+
+  function buildBackground() {
+    const c = bgCtx;
+    c.save();
+    c.translate(BG_PAD, BG_PAD);
+
+    // Deep cave gradient
+    const sky = c.createRadialGradient(585, 360, 80, 585, 410, 920);
+    sky.addColorStop(0, '#3a2d4c');
+    sky.addColorStop(0.55, '#271e36');
+    sky.addColorStop(1, '#171120');
+    c.fillStyle = sky;
+    c.fillRect(-BG_PAD, -BG_PAD, W + BG_PAD * 2, H + BG_PAD * 2);
+
+    // Subtle rocky wall patches
+    for (let i = 0; i < 65; i++) {
+      const rx = ((i * 197) % (W + 260)) - 130;
+      const ry = ((i * 131) % (H + 180)) - 90;
+      const rw = 60 + (i % 5) * 26;
+      const rh = 34 + (i % 4) * 18;
+      c.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.12)';
+      drawRoundRect(c, rx, ry, rw, rh, 16);
+      c.fill();
+    }
+
+    // Back-left dark dish chute archway
+    c.fillStyle = '#140e1c';
+    c.beginPath();
+    c.arc(88, 220, 84, Math.PI, 0, false);
+    c.lineTo(172, 330);
+    c.lineTo(4, 330);
+    c.closePath();
+    c.fill();
+
+    c.strokeStyle = '#4c3b63';
+    c.lineWidth = 12;
+    c.beginPath();
+    c.arc(88, 220, 84, Math.PI, 0, false);
+    c.stroke();
+
+    // Sloped stone chute ramp from cave depth
+    c.fillStyle = '#473959';
+    c.beginPath();
+    c.moveTo(-60, 215);
+    c.lineTo(205, 295);
+    c.lineTo(205, 325);
+    c.lineTo(-60, 248);
+    c.closePath();
+    c.fill();
+
+    // Cave floor
+    const floorGrad = c.createLinearGradient(0, 560, 0, H + BG_PAD);
+    floorGrad.addColorStop(0, '#2b2138');
+    floorGrad.addColorStop(1, '#1b1424');
+    c.fillStyle = floorGrad;
+    c.fillRect(-BG_PAD, 565, W + BG_PAD * 2, H + BG_PAD - 565);
+
+    // Upper cave stalactites
+    const stalX = [-120, -35, 60, 175, 295, 440, 740, 885, 1020, 1135, 1230];
+    c.fillStyle = '#22192e';
+    stalX.forEach((sx, idx) => {
+      const sw = 48 + (idx % 3) * 24;
+      const sh = 65 + (idx % 4) * 28;
+      c.beginPath();
+      c.moveTo(sx - sw, -BG_PAD);
+      c.lineTo(sx + sw, -BG_PAD);
+      c.lineTo(sx + sw * 0.5, 15);
+      c.quadraticCurveTo(sx, sh, sx - sw * 0.45, 15);
+      c.closePath();
+      c.fill();
+    });
+
+    // Clothesline wooden wall pegs
+    c.fillStyle = '#6e472b';
+    drawRoundRect(c, 266, 52, 18, 44, 6);
+    c.fill();
+    drawRoundRect(c, 822, 52, 18, 44, 6);
+    c.fill();
+
+    // Clean Dish Collection Wooden Hutch (Upper-Right)
+    c.fillStyle = '#3d271d';
+    drawRoundRect(c, 830, 122, 312, 300, 16);
+    c.fill();
+    c.strokeStyle = '#5c3c2c';
+    c.lineWidth = 6;
+    drawRoundRect(c, 830, 122, 312, 300, 16);
+    c.stroke();
+
+    const shelfYs = [212, 304, 396];
+    shelfYs.forEach((sy) => {
+      c.fillStyle = '#7c5136';
+      drawRoundRect(c, 838, sy, 296, 15, 5);
+      c.fill();
+      c.fillStyle = '#966546';
+      drawRoundRect(c, 840, sy, 292, 5, 3);
+      c.fill();
+    });
+
+    // Left sturdy platform bench for the Dirty Dish Mountain
+    c.fillStyle = '#4b374e';
+    drawRoundRect(c, 16, 685, 344, 150, 18);
+    c.fill();
+    c.fillStyle = '#654c69';
+    drawRoundRect(c, 12, 676, 352, 24, 10);
+    c.fill();
+
+    // Torch wall brackets
+    const torchSpots = [[395, 255], [785, 255]];
+    torchSpots.forEach(([tx, ty]) => {
+      c.fillStyle = '#4e3c30';
+      drawRoundRect(c, tx - 7, ty, 14, 42, 5);
+      c.fill();
+      c.fillStyle = '#707582';
+      drawRoundRect(c, tx - 13, ty - 4, 26, 10, 4);
+      c.fill();
+    });
+
+    c.restore();
+  }
+
+  // ==================== CHECKPOINTS FOR LOCALIZED SCRUBBING ====================
+  const CHECKPOINT_COUNT = 52;
+  function createPlateCheckpoints() {
+    const pts = [];
+    const golden = 2.39996323;
+    const maxR = PLATE_RADIUS - 16;
+    for (let i = 0; i < CHECKPOINT_COUNT; i++) {
+      const rr = maxR * Math.sqrt((i + 0.5) / CHECKPOINT_COUNT);
+      const th = i * golden;
+      pts.push({
+        dx: Math.cos(th) * rr,
+        dy: Math.sin(th) * rr,
+        clean: false
+      });
+    }
+    return pts;
+  }
+
+  function paintDirtTexture(seedOffset = 0) {
+    const c = dirtCtx;
+    c.clearRect(0, 0, DIRT_SIZE, DIRT_SIZE);
+    const half = DIRT_SIZE * 0.5;
+    const texRadius = 114;
+
+    c.save();
+    c.beginPath();
+    c.arc(half, half, texRadius, 0, Math.PI * 2);
+    c.clip();
+
+    // Warm saucy base glaze
+    const g = c.createRadialGradient(half - 12, half - 10, 10, half, half, texRadius);
+    g.addColorStop(0, 'rgba(155, 92, 48, 0.52)');
+    g.addColorStop(0.7, 'rgba(128, 72, 42, 0.42)');
+    g.addColorStop(1, 'rgba(110, 62, 36, 0.18)');
+    c.fillStyle = g;
+    c.fillRect(0, 0, DIRT_SIZE, DIRT_SIZE);
+
+    // Colorful storybook food splatters (jam, pumpkin soup, cocoa, herb sauce)
+    for (let i = 0; i < 18; i++) {
+      const ang = rand(0, Math.PI * 2);
+      const dist = rand(0, texRadius * 0.78);
+      const sx = half + Math.cos(ang) * dist;
+      const sy = half + Math.sin(ang) * dist;
+      const rx = rand(18, 42);
+      const ry = rand(14, 34);
+      const col = STAIN_COLORS[(i + seedOffset) % STAIN_COLORS.length];
+
+      c.save();
+      c.translate(sx, sy);
+      c.rotate(rand(0, Math.PI * 2));
+      c.fillStyle = col;
+      c.globalAlpha = rand(0.55, 0.85);
+      c.beginPath();
+      c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+      c.fill();
+
+      // Little splash droplets nearby
+      for (let d = 0; d < 2; d++) {
+        c.beginPath();
+        c.arc(rand(-rx, rx), rand(-ry, ry), rand(4, 9), 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    }
+
+    // Sauce ring smudge
+    c.strokeStyle = 'rgba(115, 58, 30, 0.55)';
+    c.lineWidth = 10;
+    c.beginPath();
+    c.arc(half + rand(-14, 14), half + rand(-14, 14), rand(42, 68), 0, Math.PI * 1.6);
+    c.stroke();
+
+    c.restore();
+  }
+
+  // ==================== GAME STATE ====================
+  let gameTime = 0;
+  let idleTime = 0;
+  let washedCount = 0;
+  let totalPlatesPulled = 0;
+  let platesSinceRefill = 0;
+  let nextSockAtPull = 3;
+  let sockDesignCursor = 0;
+
+  const mountainCols = [];
+  const rollingPlates = [];
+  let activePlate = null;
+  const plateFoam = [];
+
+  const sponge = {
+    x: SPONGE_HOME_X,
+    y: SPONGE_HOME_Y,
+    tx: SPONGE_HOME_X,
+    ty: SPONGE_HOME_Y,
+    vx: 0,
+    vy: 0,
+    tilt: -0.1,
+    squish: 1,
+    active: false
+  };
+
+  const goblin = {
+    grump: 0.35,
+    happyTimer: 0,
+    shockTimer: 0,
+    yawnTimer: 0,
+    nextYawnIn: 11,
+    blinkTimer: 0,
+    nextBlinkIn: 3.2,
+    lookX: 0,
+    lookY: 0,
+    steamTimer: 0
+  };
+
+  let uncoveredSock = null;
+  let flyingSock = null;
+  const hangingSocks = [];
+
+  const shelfPlates = [[], [], []];
+  const risingPlates = [];
+  const flyingCoins = [];
+  const hoardCoins = [];
+  let totalCoins = 0;
+  let hoardJiggle = 0;
+
+  const fairies = [];
+  const ambientBubbles = [];
+  const sparkles = [];
+  const wellDroplets = [];
+  let nextWellSplashIn = 3.5;
+  let autoFetchCooldown = 1.6;
+
+  // ==================== MOUNTAIN INITIALIZATION ====================
+  const COL_XS = [68, 126, 185, 244, 300];
+  const COL_TARGET_COUNTS = [18, 21, 19, 17, 15];
+
+  function makeStackedPlateData(indexHint = 0) {
+    const pal = PLATE_PALETTES[indexHint % 5];
+    return {
+      rim: pal.rim,
+      base: pal.base,
+      stain1: STAIN_COLORS[randInt(0, STAIN_COLORS.length - 1)],
+      stain2: STAIN_COLORS[randInt(0, STAIN_COLORS.length - 1)],
+      dx: rand(-7, 7),
+      tilt: rand(-0.11, 0.11),
+      w: rand(96, 112)
+    };
+  }
+
+  function initMountain() {
+    mountainCols.length = 0;
+    for (let c = 0; c < COL_XS.length; c++) {
+      const plates = [];
+      const count = COL_TARGET_COUNTS[c];
+      for (let i = 0; i < count; i++) {
+        plates.push(makeStackedPlateData(i + c));
+      }
+      mountainCols.push({
+        x: COL_XS[c],
+        baseY: 676 + (c % 2) * 8,
+        plates,
+        targetCount: count,
+        bounceY: 0,
+        bounceV: 0,
+        swayPhase: rand(0, Math.PI * 2)
+      });
+    }
+  }
+
+  function triggerMountainRefill() {
+    platesSinceRefill = 0;
+    const toSpawn = randInt(4, 6);
+    for (let i = 0; i < toSpawn; i++) {
+      // Pick column needing plates most
+      let bestCol = 0;
+      let biggestDeficit = -999;
+      for (let c = 0; c < mountainCols.length; c++) {
+        const def = mountainCols[c].targetCount - mountainCols[c].plates.length + rand(-0.5, 0.5);
+        if (def > biggestDeficit) {
+          biggestDeficit = def;
+          bestCol = c;
+        }
+      }
+      const col = mountainCols[bestCol];
+      const destY = col.baseY - col.plates.length * 25;
+      rollingPlates.push({
+        delay: i * 0.22,
+        x: -36,
+        y: 196,
+        vx: rand(210, 260),
+        vy: 68,
+        rot: 0,
+        vrot: rand(7, 11),
+        phase: 'ramp',
+        colIdx: bestCol,
+        destX: col.x + rand(-5, 5),
+        destY: clamp(destY, 150, 650),
+        data: makeStackedPlateData(randInt(0, 10))
+      });
+    }
+    goblin.shockTimer = 1.55;
+    SoundFX.playRollClatter();
+  }
+
+  // ==================== CORE DISHWASHING ACTIONS ====================
+  function spawnPlateFromMountain(byFairy = false) {
+    if (activePlate) return false;
+
+    // Pick a front-ish non-empty column
+    let chosenCol = mountainCols[mountainCols.length - 1];
+    for (let c = mountainCols.length - 1; c >= 0; c--) {
+      if (mountainCols[c].plates.length > 5) {
+        chosenCol = mountainCols[c];
+        break;
+      }
+    }
+    const popped = chosenCol.plates.pop() || makeStackedPlateData();
+    chosenCol.bounceV = 120;
+
+    const topY = clamp(chosenCol.baseY - chosenCol.plates.length * 25, 180, 640);
+    totalPlatesPulled++;
+    platesSinceRefill++;
+
+    const nextNum = washedCount + 1;
+    const isSpecial = nextNum % 10 === 0;
+    const palette = isSpecial
+      ? PLATE_PALETTES[5]
+      : PLATE_PALETTES[(totalPlatesPulled + randInt(0, 3)) % 5];
+
+    paintDirtTexture(totalPlatesPulled);
+
+    activePlate = {
+      state: 'entering',
+      x: chosenCol.x,
+      y: topY,
+      startX: chosenCol.x,
+      startY: topY,
+      enterT: 0,
+      vx: 0,
+      vy: 0,
+      scale: 0.55,
+      rot: popped.tilt,
+      palette,
+      checkpoints: createPlateCheckpoints(),
+      cleanRatio: 0,
+      cleanTime: 0,
+      bounceScale: 0,
+      sparklePhase: 0
+    };
+    plateFoam.length = 0;
+
+    if (!byFairy) {
+      goblin.grump = clamp(goblin.grump + 0.14, 0.2, 1.0);
+    } else {
+      goblin.grump = clamp(goblin.grump + 0.06, 0.2, 1.0);
+    }
+
+    SoundFX.playPlatePick();
+
+    // Uncover single sock periodically!
+    if (!uncoveredSock && !flyingSock && totalPlatesPulled >= nextSockAtPull) {
+      const design = SOCK_DESIGNS[sockDesignCursor % SOCK_DESIGNS.length];
+      sockDesignCursor++;
+      nextSockAtPull = totalPlatesPulled + randInt(5, 7);
+      uncoveredSock = {
+        x: 248,
+        y: clamp(topY + 34, 340, 560),
+        design,
+        popT: 0,
+        wigglePhase: 0
+      };
+      SoundFX.playSockBoing();
+    }
+
+    if (platesSinceRefill >= 3) {
+      triggerMountainRefill();
+    }
+    return true;
+  }
+
+  function scrubPlateSegment(x0, y0, x1, y1, brushRadius, isFairy = false) {
+    if (!activePlate || activePlate.state !== 'dirty') return;
+
+    const dist = hypot(x1 - x0, y1 - y0);
+    const steps = Math.max(1, Math.ceil(dist / 8));
+    const halfTex = DIRT_SIZE * 0.5;
+    const texScale = (DIRT_SIZE * 0.5 - 12) / PLATE_RADIUS;
+
+    let anyInside = false;
+    let newlyCleaned = 0;
+
+    for (let s = 0; s <= steps; s++) {
+      const t = steps === 0 ? 1 : s / steps;
+      const wx = lerp(x0, x1, t);
+      const wy = lerp(y0, y1, t);
+      const lx = wx - activePlate.x;
+      const ly = wy - activePlate.y;
+      const rFromCenter = hypot(lx, ly);
+
+      if (rFromCenter <= PLATE_RADIUS + brushRadius * 0.45) {
+        anyInside = true;
+
+        // Erase on localized dirt texture
+        const tx = halfTex + lx * texScale;
+        const ty = halfTex + ly * texScale;
+        const tr = brushRadius * texScale;
+
+        dirtCtx.save();
+        dirtCtx.globalCompositeOperation = 'destination-out';
+        const grad = dirtCtx.createRadialGradient(tx, ty, tr * 0.25, tx, ty, tr);
+        grad.addColorStop(0, 'rgba(0,0,0,0.96)');
+        grad.addColorStop(0.65, 'rgba(0,0,0,0.65)');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        dirtCtx.fillStyle = grad;
+        dirtCtx.beginPath();
+        dirtCtx.arc(tx, ty, tr, 0, Math.PI * 2);
+        dirtCtx.fill();
+        dirtCtx.restore();
+
+        // Check localized Vogel spiral points
+        const checkRad = brushRadius * 0.88;
+        const pts = activePlate.checkpoints;
+        for (let i = 0; i < pts.length; i++) {
+          if (!pts[i].clean) {
+            const cdx = pts[i].dx - lx;
+            const cdy = pts[i].dy - ly;
+            if (cdx * cdx + cdy * cdy <= checkRad * checkRad) {
+              pts[i].clean = true;
+              newlyCleaned++;
+            }
+          }
+        }
+
+        // Spawn soapy foam bubbles right where scrubbed
+        if (plateFoam.length < 95 && Math.random() < (isFairy ? 0.35 : 0.65)) {
+          const clampR = Math.min(rFromCenter, PLATE_RADIUS - 12);
+          const ang = Math.atan2(ly, lx);
+          plateFoam.push({
+            lx: Math.cos(ang) * clampR + rand(-10, 10),
+            ly: Math.sin(ang) * clampR + rand(-10, 10),
+            r: 3,
+            maxR: rand(12, isFairy ? 20 : 27),
+            life: 0,
+            maxLife: rand(1.1, 2.2),
+            hue: rand(185, 320)
+          });
+        }
+      }
+    }
+
+    if (anyInside) {
+      if (!isFairy) {
+        SoundFX.playScrub(clamp(dist / 35, 0.2, 1.0));
+      } else if (newlyCleaned > 0 && Math.random() < 0.35) {
+        SoundFX.playPop(1.25, 0.06);
+      }
+
+      if (Math.random() < 0.22 && ambientBubbles.length < 44) {
+        spawnAmbientBubble(
+          activePlate.x + rand(-80, 80),
+          activePlate.y + rand(-60, 40),
+          rand(9, 20)
+        );
+      }
+
+      let cleanTotal = 0;
+      const pts = activePlate.checkpoints;
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i].clean) cleanTotal++;
+      }
+      activePlate.cleanRatio = cleanTotal / pts.length;
+
+      if (activePlate.cleanRatio >= 0.86) {
+        completePlateCleaning();
+      }
+    }
+  }
+
+  function completePlateCleaning() {
+    if (!activePlate || activePlate.state === 'clean') return;
+    activePlate.state = 'clean';
+    activePlate.cleanRatio = 1;
+    activePlate.cleanTime = 0;
+    activePlate.bounceScale = 0.22;
+    dirtCtx.clearRect(0, 0, DIRT_SIZE, DIRT_SIZE);
+
+    // Pop remaining foam into celebratory sparkles
+    for (let i = 0; i < plateFoam.length; i += 2) {
+      const f = plateFoam[i];
+      spawnSparkle(activePlate.x + f.lx, activePlate.y + f.ly, '#ffffff', 1.1);
+    }
+    plateFoam.length = 0;
+
+    for (let i = 0; i < 20; i++) {
+      const ang = (i / 20) * Math.PI * 2;
+      const rr = rand(30, PLATE_RADIUS);
+      spawnSparkle(
+        activePlate.x + Math.cos(ang) * rr,
+        activePlate.y + Math.sin(ang) * rr,
+        i % 2 === 0 ? '#fff59d' : '#b8f2ff',
+        1.3
+      );
+    }
+
+    for (let i = 0; i < 5; i++) {
+      spawnAmbientBubble(activePlate.x + rand(-70, 70), activePlate.y + rand(-50, 40), rand(12, 24));
+    }
+
+    // Return sponge gently if player was scrubbing
+    if (scrubPointerId !== null) {
+      scrubPointerId = null;
+      sponge.active = false;
+      sponge.tx = SPONGE_HOME_X;
+      sponge.ty = SPONGE_HOME_Y;
+    }
+
+    SoundFX.playSparkleClean();
+  }
+
+  function tossPlateIntoWell(plate) {
+    if (!plate || plate.state === 'tossing') return;
+    plate.state = 'tossing';
+    plate.tossStartX = plate.x;
+    plate.tossStartY = plate.y;
+    plate.tossT = 0;
+    plateDragPointerId = null;
+  }
+
+  function onPlateEnteredWell(palette) {
+    washedCount++;
+    SoundFX.playSplash(0.28);
+
+    // Splash water droplets out of the well
+    spawnWellSplash(18, 1.25);
+
+    // Coins burst out ("ジャラッ")
+    const coinCount = palette.special ? 8 : randInt(4, 6);
+    SoundFX.playCoinBurst(coinCount);
+    for (let i = 0; i < coinCount; i++) {
+      const landX = rand(862, 1106);
+      const landY = rand(732, 774);
+      flyingCoins.push({
+        x: WELL_X + rand(-36, 36),
+        y: WELL_Y - 12,
+        startX: WELL_X + rand(-36, 36),
+        startY: WELL_Y - 12,
+        targetX: landX,
+        targetY: landY,
+        peakH: rand(140, 230),
+        t: -i * 0.05,
+        dur: rand(0.58, 0.78),
+        spin: rand(0, Math.PI * 2),
+        vspin: rand(10, 18)
+      });
+    }
+
+    // Float a magical bubble carrying the freshly rinsed gleaming plate up to the Collection Shelf!
+    const shelfIdx = (washedCount - 1) % 3;
+    const stackSlot = Math.floor((washedCount - 1) / 3) % 3;
+    const targetShelfX = 892 + stackSlot * 92;
+    const currentStackLen = shelfPlates[shelfIdx].filter(p => p.slot === stackSlot).length;
+    const targetShelfY = [208, 300, 392][shelfIdx] - Math.min(currentStackLen, 13) * 5.2;
+
+    risingPlates.push({
+      x: WELL_X,
+      y: WELL_Y - 18,
+      startX: WELL_X,
+      startY: WELL_Y - 18,
+      targetX: targetShelfX,
+      targetY: targetShelfY,
+      t: 0,
+      palette,
+      shelfIdx,
+      slot: stackSlot
+    });
+
+    // Check Bubble Fairy Milestones (10, 30, 60)
+    for (let m = 0; m < MILESTONES.length; m++) {
+      if (washedCount === MILESTONES[m] && fairies.length <= m) {
+        unlockBubbleFairy(m);
+      }
+    }
+
+    // Goblin happy reaction when shiny plates accumulate!
+    if (washedCount % 4 === 0 || MILESTONES.includes(washedCount)) {
+      goblin.happyTimer = 3.0;
+      goblin.grump = clamp(goblin.grump - 0.35, 0.2, 1.0);
+    }
+  }
+
+  function unlockBubbleFairy(index) {
+    const budX = 492 + index * 93;
+    const budY = 170;
+    const theme = FAIRY_THEMES[index % FAIRY_THEMES.length];
+
+    fairies.push({
+      index,
+      x: budX,
+      y: budY,
+      vx: 0,
+      vy: 0,
+      theme,
+      wingPhase: rand(0, Math.PI * 2),
+      targetCheckpoint: index * 15,
+      scrubAngle: index * 2.1,
+      carryingT: 0,
+      bobPhase: rand(0, Math.PI * 2)
+    });
+
+    for (let i = 0; i < 26; i++) {
+      spawnSparkle(budX + rand(-28, 28), budY + rand(-28, 28), theme.body, 1.5);
+    }
+    for (let i = 0; i < 8; i++) {
+      spawnAmbientBubble(budX + rand(-30, 30), budY + rand(-20, 20), rand(10, 22));
+    }
+
+    goblin.happyTimer = 3.4;
+    SoundFX.playFairyUnlock();
+  }
+
+  function collectUncoveredSock() {
+    if (!uncoveredSock) return;
+    const maxSocks = 14;
+    const slotIdx = hangingSocks.length < maxSocks
+      ? hangingSocks.length
+      : (sockDesignCursor % maxSocks);
+
+    const tx = 316 + (slotIdx / (maxSocks - 1)) * 476;
+    const norm = (tx - 275) / (830 - 275);
+    const ropeSag = Math.sin(norm * Math.PI) * 24;
+    const ty = 72 + ropeSag;
+
+    flyingSock = {
+      x: uncoveredSock.x,
+      y: uncoveredSock.y,
+      startX: uncoveredSock.x,
+      startY: uncoveredSock.y,
+      targetX: tx,
+      targetY: ty,
+      t: 0,
+      design: uncoveredSock.design,
+      slotIdx
+    };
+
+    for (let i = 0; i < 8; i++) {
+      spawnAmbientBubble(uncoveredSock.x + rand(-25, 25), uncoveredSock.y + rand(-25, 25), rand(8, 16));
+    }
+    uncoveredSock = null;
+    SoundFX.playPop(1.15, 0.2);
+  }
+
+  // ==================== AMBIENT PARTICLES ====================
+  function spawnAmbientBubble(x, y, r) {
+    if (ambientBubbles.length >= 48) return;
+    ambientBubbles.push({
+      x,
+      y,
+      r,
+      vy: -rand(22, 52),
+      wobbleAmp: rand(12, 28),
+      wobbleFreq: rand(1.4, 2.8),
+      phase: rand(0, Math.PI * 2),
+      life: 0,
+      maxLife: rand(4.5, 9.0),
+      hue: rand(170, 330)
+    });
+  }
+
+  function spawnSparkle(x, y, color = '#fff7b2', sizeMult = 1) {
+    if (sparkles.length >= 140) return;
+    const ang = rand(0, Math.PI * 2);
+    const spd = rand(25, 130);
+    sparkles.push({
+      x,
+      y,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd - rand(15, 55),
+      size: rand(4, 9) * sizeMult,
+      color,
+      life: 0,
+      maxLife: rand(0.45, 0.9)
+    });
+  }
+
+  function spawnWellSplash(count = 9, power = 1) {
+    for (let i = 0; i < count; i++) {
+      if (wellDroplets.length >= 80) break;
+      const ang = rand(-Math.PI * 0.85, -Math.PI * 0.15);
+      const spd = rand(120, 260) * power;
+      wellDroplets.push({
+        x: WELL_X + rand(-55, 55),
+        y: WELL_Y - 4,
+        vx: Math.cos(ang) * spd * 0.65,
+        vy: Math.sin(ang) * spd,
+        r: rand(3.5, 7.5),
+        life: 0,
+        maxLife: rand(0.55, 0.95)
+      });
+    }
+  }
+
+  // ==================== POINTER / MULTI-TOUCH HANDLING ====================
+  const activePointers = new Map();
+  let scrubPointerId = null;
+  let plateDragPointerId = null;
+  let dragOffsetX = 0;
+  let dragOffsetY = 0;
+  let lastDragX = 0;
+  let lastDragY = 0;
+  let dragVelX = 0;
+  let dragVelY = 0;
+
+  function toWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewX) / viewScale,
+      y: (clientY - viewY) / viewScale
+    };
+  }
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    SoundFX.unlock();
+    const pt = toWorld(e.clientX, e.clientY);
+    activePointers.set(e.pointerId, { x: pt.x, y: pt.y, prevX: pt.x, prevY: pt.y });
+
+    // Top-right Mute Button
+    if (hypot(pt.x - 1132, pt.y - 46) <= 28) {
+      SoundFX.setMuted(!SoundFX.muted);
+      if (!SoundFX.muted) SoundFX.playPop(1.1, 0.16);
+      return;
+    }
+
+    idleTime = 0;
+    if (goblin.yawnTimer > 0) goblin.yawnTimer = 0;
+
+    // 1. Pop floating ambient bubbles on tap!
+    for (let i = ambientBubbles.length - 1; i >= 0; i--) {
+      const b = ambientBubbles[i];
+      if (hypot(pt.x - b.x, pt.y - b.y) <= b.r + 14) {
+        spawnSparkle(b.x, b.y, '#d8f8ff', 0.9);
+        ambientBubbles.splice(i, 1);
+        SoundFX.playPop(1.2, 0.15);
+        return;
+      }
+    }
+
+    // 2. Tap uncovered single sock on the dish pile!
+    if (uncoveredSock && hypot(pt.x - uncoveredSock.x, pt.y - uncoveredSock.y) <= 58) {
+      collectUncoveredSock();
+      return;
+    }
+
+    // 3. Tap hanging socks on the clothesline to make them swing & chime!
+    for (let i = 0; i < hangingSocks.length; i++) {
+      const hs = hangingSocks[i];
+      if (hypot(pt.x - hs.x, pt.y - (hs.y + 26)) <= 32) {
+        hs.swingVel += rand(4.5, 7) * (Math.random() < 0.5 ? -1 : 1);
+        SoundFX.playSockPin();
+        return;
+      }
+    }
+
+    // 4. Tap treasure coin hoard to jingle coins!
+    if (totalCoins > 0 && pt.x >= 840 && pt.x <= 1135 && pt.y >= 700 && pt.y <= 795) {
+      hoardJiggle = 1.0;
+      SoundFX.playCoinBurst(3);
+      for (let i = 0; i < 5; i++) {
+        spawnSparkle(rand(870, 1100), rand(720, 765), '#ffe066', 1.0);
+      }
+      return;
+    }
+
+    // 5. Grab sparkling clean plate to drag into Bottomless Well!
+    if (
+      activePlate &&
+      activePlate.state === 'clean' &&
+      plateDragPointerId === null &&
+      hypot(pt.x - activePlate.x, pt.y - activePlate.y) <= PLATE_RADIUS + 34
+    ) {
+      plateDragPointerId = e.pointerId;
+      dragOffsetX = activePlate.x - pt.x;
+      dragOffsetY = activePlate.y - pt.y;
+      lastDragX = pt.x;
+      lastDragY = pt.y;
+      dragVelX = 0;
+      dragVelY = 0;
+      SoundFX.playPlatePick();
+      return;
+    }
+
+    // 6. Grab sponge OR touch directly on dirty plate to scrub!
+    const nearSponge = hypot(pt.x - sponge.x, pt.y - sponge.y) <= 68;
+    const nearDirtyPlate =
+      activePlate &&
+      activePlate.state === 'dirty' &&
+      hypot(pt.x - activePlate.x, pt.y - activePlate.y) <= PLATE_RADIUS + 26;
+
+    if (scrubPointerId === null && (nearSponge || nearDirtyPlate)) {
+      scrubPointerId = e.pointerId;
+      sponge.active = true;
+      sponge.tx = pt.x;
+      sponge.ty = pt.y;
+      if (nearDirtyPlate) {
+        scrubPlateSegment(pt.x, pt.y, pt.x + 1, pt.y + 1, 35, false);
+      } else {
+        SoundFX.playPop(0.95, 0.12);
+      }
+      return;
+    }
+
+    // 7. Tap (or start dragging from) the towering Dirty Dish Mountain!
+    if (pt.x >= 20 && pt.x <= 362 && pt.y >= 130 && pt.y <= 735) {
+      if (!activePlate) {
+        spawnPlateFromMountain(false);
+      } else {
+        activePlate.bounceScale = 0.14;
+        SoundFX.playPlatePick();
+      }
+      return;
+    }
+  }
+
+  function onPointerMove(e) {
+    if (!activePointers.has(e.pointerId)) return;
+    e.preventDefault();
+    const rec = activePointers.get(e.pointerId);
+    const pt = toWorld(e.clientX, e.clientY);
+    rec.prevX = rec.x;
+    rec.prevY = rec.y;
+    rec.x = pt.x;
+    rec.y = pt.y;
+
+    idleTime = 0;
+
+    if (e.pointerId === scrubPointerId) {
+      sponge.tx = clamp(pt.x, 220, 960);
+      sponge.ty = clamp(pt.y, 240, 790);
+      if (activePlate && activePlate.state === 'dirty') {
+        scrubPlateSegment(rec.prevX, rec.prevY, pt.x, pt.y, 36, false);
+      }
+    } else if (e.pointerId === plateDragPointerId && activePlate && activePlate.state === 'clean') {
+      dragVelX = pt.x - lastDragX;
+      dragVelY = pt.y - lastDragY;
+      lastDragX = pt.x;
+      lastDragY = pt.y;
+      activePlate.x = clamp(pt.x + dragOffsetX, 120, W - 90);
+      activePlate.y = clamp(pt.y + dragOffsetY, 110, H - 80);
+
+      // Auto-drop gently if dragged right over the center of the glowing well mouth!
+      const dxWell = (activePlate.x - WELL_X) / 115;
+      const dyWell = (activePlate.y - (WELL_Y - 8)) / 78;
+      if (dxWell * dxWell + dyWell * dyWell <= 0.72) {
+        tossPlateIntoWell(activePlate);
+      }
+    }
+  }
+
+  function onPointerUp(e) {
+    activePointers.delete(e.pointerId);
+
+    if (e.pointerId === scrubPointerId) {
+      scrubPointerId = null;
+      sponge.active = false;
+      sponge.tx = SPONGE_HOME_X;
+      sponge.ty = SPONGE_HOME_Y;
+    }
+
+    if (e.pointerId === plateDragPointerId) {
+      plateDragPointerId = null;
+      if (activePlate && activePlate.state === 'clean') {
+        // Check proximity OR flick velocity toward the Bottomless Well
+        const projX = activePlate.x + dragVelX * 5.5;
+        const projY = activePlate.y + dragVelY * 5.5;
+        const nearNow = hypot(activePlate.x - WELL_X, (activePlate.y - WELL_Y) * 1.25) <= 175;
+        const flickedIn = hypot(projX - WELL_X, (projY - WELL_Y) * 1.25) <= 165 && dragVelX > 3;
+
+        if (nearNow || flickedIn) {
+          tossPlateIntoWell(activePlate);
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+
+  // ==================== UPDATE LOOP ====================
+  function update(dt) {
+    gameTime += dt;
+    idleTime += dt;
+
+    // Periodic ambient soap bubbles floating lazily around the cave
+    if (ambientBubbles.length < 18 && Math.random() < dt * 2.1) {
+      spawnAmbientBubble(
+        PLATE_CENTER_X + rand(-135, 135),
+        PLATE_CENTER_Y + rand(-70, 50),
+        rand(7, 19)
+      );
+    }
+
+    // Periodic water splash / mist from the Bottomless Well ("井戸から時々しぶき")
+    nextWellSplashIn -= dt;
+    if (nextWellSplashIn <= 0) {
+      nextWellSplashIn = rand(3.6, 6.8);
+      spawnWellSplash(randInt(6, 11), 0.72);
+      if (ambientBubbles.length < 40) {
+        spawnAmbientBubble(WELL_X + rand(-45, 45), WELL_Y - 15, rand(8, 15));
+      }
+      SoundFX.playSplash(0.08);
+    }
+
+    // Mountain columns spring bounce & rolling replenishment plates
+    for (let c = 0; c < mountainCols.length; c++) {
+      const col = mountainCols[c];
+      col.bounceY += col.bounceV * dt;
+      col.bounceV += (-col.bounceY * 140 - col.bounceV * 12) * dt;
+    }
+
+    for (let i = rollingPlates.length - 1; i >= 0; i--) {
+      const rp = rollingPlates[i];
+      if (rp.delay > 0) {
+        rp.delay -= dt;
+        continue;
+      }
+      rp.rot += rp.vrot * dt;
+      if (rp.phase === 'ramp') {
+        rp.x += rp.vx * dt;
+        rp.y = 212 + (rp.x + 60) * 0.31;
+        if (rp.x >= Math.min(185, rp.destX)) {
+          rp.phase = 'fall';
+        }
+      } else {
+        rp.x = lerp(rp.x, rp.destX, Math.min(1, dt * 8));
+        rp.vy += 880 * dt;
+        rp.y += rp.vy * dt;
+        if (rp.y >= rp.destY) {
+          const col = mountainCols[rp.colIdx];
+          if (col.plates.length < col.targetCount + 3) {
+            col.plates.push(rp.data);
+          }
+          col.bounceV = 150;
+          SoundFX.playPlatePick();
+          rollingPlates.splice(i, 1);
+        }
+      }
+    }
+
+    // Active plate states
+    if (activePlate) {
+      if (activePlate.bounceScale > 0) {
+        activePlate.bounceScale = Math.max(0, activePlate.bounceScale - dt * 0.9);
+      }
+
+      if (activePlate.state === 'entering') {
+        activePlate.enterT = Math.min(1, activePlate.enterT + dt * 3.1);
+        const t = activePlate.enterT;
+        const ease = 1 - Math.pow(1 - t, 3);
+        activePlate.x = lerp(activePlate.startX, PLATE_CENTER_X, ease);
+        activePlate.y = lerp(activePlate.startY, PLATE_CENTER_Y, ease) - Math.sin(t * Math.PI) * 115;
+        activePlate.scale = lerp(0.55, 1.0, ease);
+        activePlate.rot = lerp(activePlate.rot, 0, ease);
+        if (t >= 1) {
+          activePlate.state = 'dirty';
+          activePlate.x = PLATE_CENTER_X;
+          activePlate.y = PLATE_CENTER_Y;
+          activePlate.scale = 1;
+          spawnWellSplash(0);
+          for (let b = 0; b < 4; b++) {
+            spawnAmbientBubble(PLATE_CENTER_X + rand(-95, 95), PLATE_CENTER_Y + rand(-60, 60), rand(8, 15));
+          }
+        }
+      } else if (activePlate.state === 'clean') {
+        activePlate.cleanTime += dt;
+        activePlate.sparklePhase += dt * 2.6;
+        if (plateDragPointerId === null) {
+          activePlate.x = lerp(activePlate.x, PLATE_CENTER_X, Math.min(1, dt * 10));
+          activePlate.y = lerp(activePlate.y, PLATE_CENTER_Y, Math.min(1, dt * 10));
+        }
+      } else if (activePlate.state === 'tossing') {
+        activePlate.tossT = Math.min(1, activePlate.tossT + dt * 2.4);
+        const t = activePlate.tossT;
+        activePlate.x = lerp(activePlate.tossStartX, WELL_X, t);
+        activePlate.y = lerp(activePlate.tossStartY, WELL_Y + 26, t * t) - Math.sin(t * Math.PI) * 130;
+        activePlate.scale = lerp(1.0, 0.32, t);
+        activePlate.rot += dt * 7.5;
+        if (t >= 1) {
+          const pal = activePlate.palette;
+          activePlate = null;
+          onPlateEnteredWell(pal);
+        }
+      }
+    }
+
+    // Foam bubbles on active plate
+    for (let i = plateFoam.length - 1; i >= 0; i--) {
+      const f = plateFoam[i];
+      f.life += dt;
+      f.r = lerp(f.r, f.maxR, Math.min(1, dt * 12));
+      if (f.life >= f.maxLife) {
+        plateFoam.splice(i, 1);
+      }
+    }
+
+    // Sponge physics
+    const prevSx = sponge.x;
+    const prevSy = sponge.y;
+    sponge.x = lerp(sponge.x, sponge.tx, Math.min(1, dt * 22));
+    sponge.y = lerp(sponge.y, sponge.ty, Math.min(1, dt * 22));
+    sponge.vx = (sponge.x - prevSx) / Math.max(dt, 0.001);
+    sponge.vy = (sponge.y - prevSy) / Math.max(dt, 0.001);
+    const spd = hypot(sponge.vx, sponge.vy);
+    sponge.squish = sponge.active ? clamp(1 + spd * 0.00025, 1, 1.18) : 1;
+    sponge.tilt = sponge.active ? clamp(sponge.vx * 0.00045, -0.32, 0.32) : -0.08;
+
+    // Bubble Fairies continuous helper logic ("自動でお皿をこすってくれる" & "妖精が働き続ける")
+    if (fairies.length > 0 && !activePlate) {
+      autoFetchCooldown -= dt;
+      if (autoFetchCooldown <= 0 && idleTime > 1.4) {
+        spawnPlateFromMountain(true);
+        autoFetchCooldown = 1.6;
+      }
+    } else {
+      autoFetchCooldown = 1.4;
+    }
+
+    for (let i = 0; i < fairies.length; i++) {
+      const f = fairies[i];
+      f.wingPhase += dt * 24;
+      f.bobPhase += dt * 3.2;
+
+      let goalX = 470 + i * 115 + Math.cos(gameTime * 1.4 + i * 2) * 28;
+      let goalY = 230 + Math.sin(gameTime * 1.9 + i) * 18;
+
+      if (activePlate && activePlate.state === 'dirty') {
+        const pts = activePlate.checkpoints;
+        let cp = pts[f.targetCheckpoint % pts.length];
+        if (!cp || cp.clean) {
+          for (let k = 0; k < pts.length; k++) {
+            const idx = (f.targetCheckpoint + k * 7 + i * 13) % pts.length;
+            if (!pts[idx].clean) {
+              f.targetCheckpoint = idx;
+              cp = pts[idx];
+              break;
+            }
+          }
+        }
+        if (cp && !cp.clean) {
+          f.scrubAngle += dt * (7.5 + i * 1.2);
+          goalX = activePlate.x + cp.dx + Math.cos(f.scrubAngle) * 16;
+          goalY = activePlate.y + cp.dy + Math.sin(f.scrubAngle) * 16;
+
+          const prevFx = f.x;
+          const prevFy = f.y;
+          f.x = lerp(f.x, goalX, Math.min(1, dt * 6.5));
+          f.y = lerp(f.y, goalY, Math.min(1, dt * 6.5));
+
+          if (hypot(f.x - (activePlate.x + cp.dx), f.y - (activePlate.y + cp.dy)) < 38) {
+            scrubPlateSegment(prevFx, prevFy, f.x, f.y, 23, true);
+          }
+          continue;
+        }
+      } else if (
+        activePlate &&
+        activePlate.state === 'clean' &&
+        plateDragPointerId === null
+      ) {
+        // Hover cheerfully around clean plate; if player is idle > 3.0s, carry it to the well!
+        const ang = gameTime * 2.2 + (i * Math.PI * 2) / Math.max(1, fairies.length);
+        goalX = activePlate.x + Math.cos(ang) * 95;
+        goalY = activePlate.y + Math.sin(ang) * 65 - 20;
+
+        if (activePlate.cleanTime > 3.0 && idleTime > 2.2 && i === 0) {
+          tossPlateIntoWell(activePlate);
+        }
+      }
+
+      f.x = lerp(f.x, goalX, Math.min(1, dt * 3.8));
+      f.y = lerp(f.y, goalY, Math.min(1, dt * 3.8));
+
+      if (Math.random() < dt * 2.5 && sparkles.length < 130) {
+        spawnSparkle(f.x + rand(-10, 10), f.y + rand(6, 16), f.theme.body, 0.55);
+      }
+    }
+
+    // Uncovered & flying socks
+    if (uncoveredSock) {
+      uncoveredSock.popT = Math.min(1, uncoveredSock.popT + dt * 3.5);
+      uncoveredSock.wigglePhase += dt * 5.5;
+    }
+    if (flyingSock) {
+      flyingSock.t = Math.min(1, flyingSock.t + dt * 2.1);
+      const t = flyingSock.t;
+      const ease = 1 - Math.pow(1 - t, 3);
+      flyingSock.x = lerp(flyingSock.startX, flyingSock.targetX, ease);
+      flyingSock.y = lerp(flyingSock.startY, flyingSock.targetY, ease) - Math.sin(t * Math.PI) * 95;
+      if (t >= 1) {
+        const entry = {
+          x: flyingSock.targetX,
+          y: flyingSock.targetY,
+          design: flyingSock.design,
+          swing: 0.45,
+          swingVel: 0
+        };
+        if (flyingSock.slotIdx < hangingSocks.length) {
+          hangingSocks[flyingSock.slotIdx] = entry;
+        } else {
+          hangingSocks.push(entry);
+        }
+        spawnSparkle(entry.x, entry.y + 15, '#fff3b0', 1.2);
+        SoundFX.playSockPin();
+        flyingSock = null;
+      }
+    }
+
+    // Swaying hanging socks on clothesline
+    for (let i = 0; i < hangingSocks.length; i++) {
+      const hs = hangingSocks[i];
+      const breeze = Math.sin(gameTime * 1.7 + i * 0.7) * 0.45;
+      hs.swingVel += (-hs.swing * 14 - hs.swingVel * 2.6 + breeze) * dt;
+      hs.swing += hs.swingVel * dt;
+    }
+
+    // Rising plate bubbles from Well -> Wooden Collection Hutch
+    for (let i = risingPlates.length - 1; i >= 0; i--) {
+      const rp = risingPlates[i];
+      rp.t = Math.min(1, rp.t + dt * 1.45);
+      const ease = 1 - Math.pow(1 - rp.t, 3);
+      rp.x = lerp(rp.startX, rp.targetX, ease) + Math.sin(rp.t * Math.PI * 2) * 18 * (1 - rp.t);
+      rp.y = lerp(rp.startY, rp.targetY, ease);
+      if (rp.t >= 1) {
+        const shelf = shelfPlates[rp.shelfIdx];
+        const inSlot = shelf.filter(p => p.slot === rp.slot);
+        if (inSlot.length < 15) {
+          shelf.push({
+            x: rp.targetX + rand(-2.5, 2.5),
+            y: rp.targetY,
+            palette: rp.palette,
+            slot: rp.slot
+          });
+        }
+        spawnSparkle(rp.targetX, rp.targetY, '#ffffff', 0.9);
+        SoundFX.playPop(1.35, 0.11);
+        risingPlates.splice(i, 1);
+      }
+    }
+
+    // Flying coins from Well -> Gold Coin Hoard
+    if (hoardJiggle > 0) hoardJiggle = Math.max(0, hoardJiggle - dt * 3.2);
+    for (let i = flyingCoins.length - 1; i >= 0; i--) {
+      const fc = flyingCoins[i];
+      fc.t += dt / fc.dur;
+      if (fc.t < 0) continue;
+      fc.spin += fc.vspin * dt;
+      const t = Math.min(1, fc.t);
+      fc.x = lerp(fc.startX, fc.targetX, t);
+      fc.y = lerp(fc.startY, fc.targetY, t) - Math.sin(t * Math.PI) * fc.peakH;
+      if (t >= 1) {
+        totalCoins++;
+        hoardJiggle = 0.65;
+        if (hoardCoins.length < 165) {
+          const moundLift = Math.min(44, totalCoins * 0.22);
+          hoardCoins.push({
+            x: fc.targetX,
+            y: fc.targetY - rand(0, moundLift),
+            tilt: rand(-0.35, 0.35),
+            shade: rand(0, 1)
+          });
+          hoardCoins.sort((a, b) => a.y - b.y);
+        }
+        spawnSparkle(fc.targetX, fc.targetY - 6, '#ffe066', 0.8);
+        flyingCoins.splice(i, 1);
+      }
+    }
+
+    // Goblin personality & idle life ("ゴブリンがあくびをする", proud glances, comical grump)
+    if (goblin.happyTimer > 0) goblin.happyTimer = Math.max(0, goblin.happyTimer - dt);
+    if (goblin.shockTimer > 0) goblin.shockTimer = Math.max(0, goblin.shockTimer - dt);
+    if (goblin.yawnTimer > 0) goblin.yawnTimer = Math.max(0, goblin.yawnTimer - dt);
+
+    goblin.nextBlinkIn -= dt;
+    if (goblin.nextBlinkIn <= 0) {
+      goblin.blinkTimer = 0.14;
+      goblin.nextBlinkIn = rand(2.4, 5.2);
+    }
+    if (goblin.blinkTimer > 0) goblin.blinkTimer = Math.max(0, goblin.blinkTimer - dt);
+
+    // Occasional proud happy glance when plenty of shiny plates are stacked
+    if (washedCount >= 4 && goblin.happyTimer <= 0 && goblin.shockTimer <= 0 && goblin.yawnTimer <= 0) {
+      if (Math.random() < dt * 0.045) {
+        goblin.happyTimer = 2.4;
+      }
+    }
+
+    // Periodic idle yawn
+    if (idleTime > 6.5 && goblin.happyTimer <= 0 && goblin.shockTimer <= 0 && goblin.yawnTimer <= 0) {
+      goblin.nextYawnIn -= dt;
+      if (goblin.nextYawnIn <= 0) {
+        goblin.yawnTimer = 2.5;
+        goblin.nextYawnIn = rand(12, 17);
+        SoundFX.playYawn();
+        spawnAmbientBubble(598, 345, 13);
+      }
+    }
+
+    // Goblin eye tracking target
+    let targetLookX = 0;
+    let targetLookY = 0.2;
+    if (goblin.shockTimer > 0) {
+      targetLookX = -0.85;
+      targetLookY = -0.2;
+    } else if (goblin.happyTimer > 0) {
+      targetLookX = 0.75;
+      targetLookY = -0.15;
+    } else if (sponge.active) {
+      targetLookX = clamp((sponge.x - 585) / 220, -0.85, 0.85);
+      targetLookY = clamp((sponge.y - 340) / 320, -0.3, 0.85);
+    } else if (plateDragPointerId !== null && activePlate) {
+      targetLookX = clamp((activePlate.x - 585) / 260, -0.9, 0.9);
+      targetLookY = clamp((activePlate.y - 340) / 320, -0.4, 0.8);
+    } else {
+      targetLookX = Math.sin(gameTime * 0.7) * 0.35;
+      targetLookY = 0.25 + Math.cos(gameTime * 0.5) * 0.15;
+    }
+    goblin.lookX = lerp(goblin.lookX, targetLookX, Math.min(1, dt * 6));
+    goblin.lookY = lerp(goblin.lookY, targetLookY, Math.min(1, dt * 6));
+
+    // Update ambient bubbles, sparkles, well droplets
+    for (let i = ambientBubbles.length - 1; i >= 0; i--) {
+      const b = ambientBubbles[i];
+      b.life += dt;
+      b.y += b.vy * dt;
+      b.x += Math.cos(gameTime * b.wobbleFreq + b.phase) * b.wobbleAmp * dt;
+      if (b.life >= b.maxLife || b.y < -30) {
+        ambientBubbles.splice(i, 1);
+      }
+    }
+
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.life += dt;
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.vy += 120 * dt;
+      if (sp.life >= sp.maxLife) {
+        sparkles.splice(i, 1);
+      }
+    }
+
+    for (let i = wellDroplets.length - 1; i >= 0; i--) {
+      const wd = wellDroplets[i];
+      wd.life += dt;
+      wd.x += wd.vx * dt;
+      wd.y += wd.vy * dt;
+      wd.vy += 520 * dt;
+      if (wd.life >= wd.maxLife) {
+        wellDroplets.splice(i, 1);
+      }
+    }
+  }
+
+  // ==================== DRAWING FUNCTIONS ====================
+  function drawTorchFlames() {
+    const spots = [[395, 246], [785, 246]];
+    spots.forEach(([tx, ty], idx) => {
+      const flick = Math.sin(gameTime * 11 + idx * 2.4) * 4 + Math.cos(gameTime * 17) * 2;
+      const glow = ctx.createRadialGradient(tx, ty - 8, 6, tx, ty - 8, 120 + flick * 2);
+      glow.addColorStop(0, 'rgba(255, 196, 92, 0.34)');
+      glow.addColorStop(0.5, 'rgba(255, 132, 48, 0.12)');
+      glow.addColorStop(1, 'rgba(255, 120, 40, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(tx, ty - 8, 128, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ff7b29';
+      ctx.beginPath();
+      ctx.moveTo(tx - 11, ty);
+      ctx.quadraticCurveTo(tx - 13, ty - 22, tx + flick * 0.4, ty - 34 - flick * 0.5);
+      ctx.quadraticCurveTo(tx + 13, ty - 22, tx + 11, ty);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ffe169';
+      ctx.beginPath();
+      ctx.moveTo(tx - 6, ty - 1);
+      ctx.quadraticCurveTo(tx - 6, ty - 14, tx + flick * 0.25, ty - 22 - flick * 0.3);
+      ctx.quadraticCurveTo(tx + 6, ty - 14, tx + 6, ty - 1);
+      ctx.closePath();
+      ctx.fill();
+    });
+  }
+
+  function drawSideDirtyPlate(x, y, w, tilt, rimColor, baseColor, stain1, stain2) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+
+    // Bottom ceramic shadow
+    ctx.fillStyle = 'rgba(20, 12, 28, 0.36)';
+    ctx.beginPath();
+    ctx.ellipse(0, 7, w * 0.5, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rim body
+    ctx.fillStyle = rimColor;
+    ctx.beginPath();
+    ctx.ellipse(0, 3, w * 0.5, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Upper porcelain face
+    ctx.fillStyle = baseColor;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, w * 0.48, 13.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Food stains peeking on stacked plate
+    ctx.fillStyle = stain1;
+    ctx.globalAlpha = 0.75;
+    ctx.beginPath();
+    ctx.ellipse(-w * 0.14, -1, w * 0.16, 5.2, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = stain2;
+    ctx.beginPath();
+    ctx.ellipse(w * 0.15, 2, w * 0.13, 4.5, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawDishMountain() {
+    // Rolling plates coming out of the back cave chute
+    for (let i = 0; i < rollingPlates.length; i++) {
+      const rp = rollingPlates[i];
+      if (rp.delay > 0) continue;
+      ctx.save();
+      ctx.translate(rp.x, rp.y);
+      ctx.rotate(rp.rot);
+      ctx.fillStyle = rp.data.rim;
+      ctx.beginPath();
+      ctx.arc(0, 0, 34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rp.data.base;
+      ctx.beginPath();
+      ctx.arc(0, 0, 27, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rp.data.stain1;
+      ctx.beginPath();
+      ctx.arc(-5, 3, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Subtle inviting glow when stand is empty
+    const highlightTop = !activePlate;
+    const pulse = 0.5 + 0.5 * Math.sin(gameTime * 4.2);
+
+    for (let c = 0; c < mountainCols.length; c++) {
+      const col = mountainCols[c];
+      const sway = Math.sin(gameTime * 1.4 + col.swayPhase) * 3.5;
+
+      for (let i = 0; i < col.plates.length; i++) {
+        const p = col.plates[i];
+        const ratio = i / Math.max(1, col.plates.length);
+        const px = col.x + p.dx + sway * ratio * ratio;
+        const py = col.baseY - i * 25 + col.bounceY * ratio;
+
+        drawSideDirtyPlate(px, py, p.w, p.tilt + sway * 0.004 * ratio, p.rim, p.base, p.stain1, p.stain2);
+
+        if (highlightTop && c >= 3 && i === col.plates.length - 1) {
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(p.tilt);
+          ctx.strokeStyle = `rgba(255, 240, 150, ${0.3 + pulse * 0.45})`;
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, p.w * 0.52, 16, 0, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    // Uncovered Single Sock poking out of the dish mountain!
+    if (uncoveredSock) {
+      const sc = lerp(0.2, 1.08, Math.min(1, uncoveredSock.popT));
+      const wig = Math.sin(uncoveredSock.wigglePhase) * 0.16;
+      ctx.save();
+      ctx.translate(uncoveredSock.x, uncoveredSock.y);
+
+      const sGlow = ctx.createRadialGradient(0, 0, 6, 0, 0, 48);
+      sGlow.addColorStop(0, 'rgba(255, 244, 163, 0.55)');
+      sGlow.addColorStop(1, 'rgba(255, 244, 163, 0)');
+      ctx.fillStyle = sGlow;
+      ctx.beginPath();
+      ctx.arc(0, 0, 48, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.scale(sc, sc);
+      ctx.rotate(wig - 0.25);
+      drawSockShape(uncoveredSock.design, 1.05);
+      ctx.restore();
+    }
+  }
+
+  function drawSockShape(design, scale = 1) {
+    ctx.save();
+    ctx.scale(scale, scale);
+
+    // Classic L-shaped cute sock silhouette centered near cuff
+    ctx.beginPath();
+    ctx.moveTo(-13, -22);
+    ctx.lineTo(11, -22);
+    ctx.lineTo(11, 10);
+    ctx.quadraticCurveTo(12, 22, 24, 24);
+    ctx.arc(23, 33, 11, -Math.PI * 0.45, Math.PI * 0.65, false);
+    ctx.lineTo(-4, 42);
+    ctx.quadraticCurveTo(-16, 41, -15, 26);
+    ctx.closePath();
+
+    ctx.fillStyle = design.bg;
+    ctx.fill();
+
+    ctx.save();
+    ctx.clip();
+
+    // Heel & Toe patches
+    ctx.fillStyle = design.toe;
+    ctx.beginPath();
+    ctx.arc(-13, 28, 12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(28, 33, 13, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Pattern details
+    ctx.fillStyle = design.stripe;
+    if (design.pattern === 'stripes') {
+      ctx.fillRect(-18, -10, 36, 6);
+      ctx.fillRect(-18, 3, 36, 6);
+      ctx.fillRect(-18, 16, 36, 5);
+    } else if (design.pattern === 'dots') {
+      const dots = [[-5, -6], [5, 0], [-4, 10], [6, 17], [12, 28]];
+      dots.forEach(([dx, dy]) => {
+        ctx.beginPath();
+        ctx.arc(dx, dy, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (design.pattern === 'stars') {
+      const stars = [[0, -4], [-2, 13], [11, 25]];
+      stars.forEach(([sx, sy]) => {
+        ctx.beginPath();
+        ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else {
+      const hearts = [[-1, -3], [2, 13]];
+      hearts.forEach(([hx, hy]) => {
+        ctx.beginPath();
+        ctx.arc(hx - 2.5, hy, 3, 0, Math.PI * 2);
+        ctx.arc(hx + 2.5, hy, 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // Ribbed cuff
+    ctx.fillStyle = design.toe;
+    ctx.fillRect(-15, -23, 28, 7);
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(40, 20, 35, 0.45)';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawClothesline() {
+    // Braided clothesline rope sagging across upper cave
+    ctx.strokeStyle = '#c8a97e';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(275, 72);
+    ctx.quadraticCurveTo(552, 120, 830, 72);
+    ctx.stroke();
+
+    for (let i = 0; i < hangingSocks.length; i++) {
+      const hs = hangingSocks[i];
+      ctx.save();
+      ctx.translate(hs.x, hs.y);
+      ctx.rotate(hs.swing);
+      ctx.translate(0, 20);
+      drawSockShape(hs.design, 0.82);
+
+      // Wooden clothespin gripping the sock cuff
+      ctx.fillStyle = '#deb887';
+      drawRoundRect(ctx, -4, -26, 8, 16, 3);
+      ctx.fill();
+      ctx.strokeStyle = '#8d633a';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (flyingSock) {
+      ctx.save();
+      ctx.translate(flyingSock.x, flyingSock.y);
+      ctx.rotate(flyingSock.t * Math.PI * 2);
+      drawSockShape(flyingSock.design, 0.95);
+      ctx.restore();
+    }
+  }
+
+  function drawFairyMilestoneBuds() {
+    // Visual-only progress buds (no numbers!) for 10, 30, 60 plates
+    const prevCaps = [0, 10, 30];
+    for (let i = 0; i < MILESTONES.length; i++) {
+      const bx = 492 + i * 93;
+      const by = 170;
+      const target = MILESTONES[i];
+      const prev = prevCaps[i];
+      const unlocked = fairies.length > i;
+      const progress = unlocked ? 1 : clamp((washedCount - prev) / (target - prev), 0, 1);
+      const theme = FAIRY_THEMES[i];
+
+      ctx.save();
+      ctx.translate(bx, by);
+
+      // Hanging vine stem from arch
+      ctx.strokeStyle = '#567d46';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, -32);
+      ctx.lineTo(0, -16);
+      ctx.stroke();
+
+      if (unlocked) {
+        // Bloomed glowing fairy flower perch
+        const g = ctx.createRadialGradient(0, 0, 3, 0, 0, 26);
+        g.addColorStop(0, theme.body);
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, 26, 0, Math.PI * 2);
+        ctx.fill();
+
+        for (let p = 0; p < 5; p++) {
+          const a = (p / 5) * Math.PI * 2 + gameTime * 0.4;
+          ctx.fillStyle = theme.wing;
+          ctx.beginPath();
+          ctx.ellipse(Math.cos(a) * 11, Math.sin(a) * 11, 8, 5, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = theme.body;
+        ctx.beginPath();
+        ctx.arc(0, 0, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Translucent soap-crystal bud gradually filling up
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (progress > 0) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(0, 0, 15.5, 0, Math.PI * 2);
+          ctx.clip();
+          const fillH = 32 * progress;
+          ctx.fillStyle = theme.body;
+          ctx.globalAlpha = 0.78;
+          ctx.fillRect(-17, 16 - fillH, 34, fillH + 2);
+          ctx.restore();
+        }
+
+        ctx.strokeStyle = 'rgba(230, 245, 255, 0.45)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Glass shine highlight
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.beginPath();
+        ctx.arc(-6, -6, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawCollectionShelves() {
+    for (let s = 0; s < 3; s++) {
+      const list = shelfPlates[s];
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.fillStyle = p.palette.rim;
+        ctx.beginPath();
+        ctx.ellipse(0, 2, 36, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = p.palette.base;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 34, 7.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Occasional twinkle on collected clean plates
+    if (washedCount > 0) {
+      const idx = Math.floor(gameTime * 3) % Math.max(1, Math.min(washedCount, 30));
+      const s = idx % 3;
+      const list = shelfPlates[s];
+      if (list.length > 0) {
+        const target = list[idx % list.length];
+        const pulse = Math.abs(Math.sin(gameTime * 7));
+        drawFourStar(target.x + 18, target.y - 4, 6 * pulse, '#fff8c4');
+      }
+    }
+  }
+
+  function drawFourStar(x, y, r, color) {
+    if (r <= 0.5) return;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.quadraticCurveTo(r * 0.22, -r * 0.22, r, 0);
+    ctx.quadraticCurveTo(r * 0.22, r * 0.22, 0, r);
+    ctx.quadraticCurveTo(-r * 0.22, r * 0.22, -r, 0);
+    ctx.quadraticCurveTo(-r * 0.22, -r * 0.22, 0, -r);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawGoblinBody() {
+    const gx = 585;
+    const bob = Math.sin(gameTime * 2.3) * 3.5;
+    const gy = 334 + bob;
+    const isHappy = goblin.happyTimer > 0;
+    const isShock = goblin.shockTimer > 0;
+    const isYawn = goblin.yawnTimer > 0;
+    const grump = goblin.grump;
+
+    ctx.save();
+    ctx.translate(gx, gy);
+
+    // Torso & Kitchen Apron
+    ctx.fillStyle = '#6da34d';
+    ctx.beginPath();
+    ctx.ellipse(0, 128, 86, 78, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cream kitchen apron with cute patch
+    ctx.fillStyle = '#f2e8d5';
+    drawRoundRect(ctx, -64, 72, 128, 110, 26);
+    ctx.fill();
+    ctx.strokeStyle = '#cbb99d';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Apron neck strap & patched pocket
+    ctx.strokeStyle = '#e6dac3';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.arc(0, 62, 34, 0.2, Math.PI - 0.2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#8ab4e8';
+    drawRoundRect(ctx, 14, 108, 26, 24, 6);
+    ctx.fill();
+
+    // Expressive Floppy Goblin Ears
+    let earAngle = 0.24 + grump * 0.34;
+    if (isHappy) earAngle = -0.14 + Math.sin(gameTime * 14) * 0.08;
+    else if (isShock) earAngle = -0.22;
+    else if (isYawn) earAngle = 0.42;
+
+    [-1, 1].forEach((side) => {
+      ctx.save();
+      ctx.translate(side * 66, 4);
+      ctx.rotate(side * earAngle);
+      ctx.fillStyle = '#75ad52';
+      ctx.beginPath();
+      ctx.moveTo(0, -16);
+      ctx.quadraticCurveTo(side * 58, -22, side * 78, 8);
+      ctx.quadraticCurveTo(side * 45, 24, 0, 16);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#d49b87';
+      ctx.beginPath();
+      ctx.moveTo(side * 8, -5);
+      ctx.quadraticCurveTo(side * 46, -8, side * 62, 7);
+      ctx.quadraticCurveTo(side * 38, 15, side * 8, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Chubby round head
+    const headGrad = ctx.createRadialGradient(-16, -22, 12, 0, 0, 82);
+    headGrad.addColorStop(0, '#96cc6e');
+    headGrad.addColorStop(1, '#6ba348');
+    ctx.fillStyle = headGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 74, 66, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Comical Polka-dot Cleaning Bandana / Kerchief on head
+    ctx.fillStyle = '#d95d48';
+    ctx.beginPath();
+    ctx.arc(0, -14, 69, Math.PI * 1.06, -Math.PI * 0.06, false);
+    ctx.quadraticCurveTo(0, -34, -68, -22);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bandana tie knot ears on top-left
+    ctx.beginPath();
+    ctx.ellipse(-52, -52, 16, 8, -0.5, 0, Math.PI * 2);
+    ctx.ellipse(-36, -60, 15, 7, -1.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffe5d9';
+    [[-28, -52], [0, -58], [28, -50], [-12, -40], [18, -40]].forEach(([dx, dy]) => {
+      ctx.beginPath();
+      ctx.arc(dx, dy, 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Rosy cheeks
+    ctx.fillStyle = isHappy ? 'rgba(255, 115, 130, 0.52)' : 'rgba(235, 130, 120, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(-44, 16, 15, 10, 0, 0, Math.PI * 2);
+    ctx.ellipse(44, 16, 15, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes
+    const eyeXs = [-27, 27];
+    eyeXs.forEach((ex, idx) => {
+      const side = idx === 0 ? -1 : 1;
+      ctx.save();
+      ctx.translate(ex, -4);
+
+      if (isHappy) {
+        // Joyful crescent eyes (^ ^)
+        ctx.strokeStyle = '#26381c';
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 4, 13, Math.PI * 1.15, -Math.PI * 0.15, false);
+        ctx.stroke();
+      } else if (isYawn || goblin.blinkTimer > 0) {
+        // Squeezed sleepy eyes
+        ctx.strokeStyle = '#26381c';
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-13, 0);
+        ctx.quadraticCurveTo(0, 7, 13, 0);
+        ctx.stroke();
+
+        if (isYawn && idx === 1) {
+          // Cute tiny yawn tear droplet
+          ctx.fillStyle = '#9be8ff';
+          ctx.beginPath();
+          ctx.arc(15, 5, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // Big expressive cartoon eyeballs
+        const eyeR = isShock ? 18 : 16;
+        ctx.fillStyle = '#fffef9';
+        ctx.beginPath();
+        ctx.arc(0, 0, eyeR, 0, Math.PI * 2);
+        ctx.fill();
+
+        const px = goblin.lookX * 6;
+        const py = goblin.lookY * 5;
+        ctx.fillStyle = '#28361e';
+        ctx.beginPath();
+        ctx.arc(px, py, isShock ? 5.5 : 7.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(px - 2.5, py - 2.5, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Reluctant half-closed upper eyelids (heavier as grumpiness rises!)
+        if (!isShock) {
+          const lidDrop = 6 + grump * 11;
+          ctx.fillStyle = '#75ad52';
+          ctx.beginPath();
+          ctx.arc(0, 0, eyeR + 1, Math.PI, 0, false);
+          ctx.closePath();
+          ctx.save();
+          ctx.clip();
+          ctx.fillRect(-eyeR - 2, -eyeR - 2, eyeR * 2 + 4, lidDrop);
+          ctx.restore();
+
+          ctx.strokeStyle = '#3f6329';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(-eyeR, -eyeR + lidDrop);
+          ctx.lineTo(eyeR, -eyeR + lidDrop + side * grump * 3);
+          ctx.stroke();
+        }
+      }
+
+      // Expressive Eyebrows
+      ctx.strokeStyle = '#2f4a1e';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      if (isHappy) {
+        ctx.moveTo(-14, -20);
+        ctx.quadraticCurveTo(0, -28, 14, -20);
+      } else if (isShock) {
+        ctx.moveTo(-14, -26);
+        ctx.quadraticCurveTo(0, -34, 14, -24);
+      } else {
+        const innerY = -17 + grump * 8;
+        const outerY = -21 - grump * 3;
+        ctx.moveTo(side < 0 ? -15 : 15, outerY);
+        ctx.lineTo(side < 0 ? 14 : -14, innerY);
+      }
+      ctx.stroke();
+
+      ctx.restore();
+    });
+
+    // Plump comical round goblin nose
+    ctx.fillStyle = '#8cc25a';
+    ctx.beginPath();
+    ctx.ellipse(0, 11, 14, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#4c7532';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(0, 11, 13, -0.4, Math.PI + 0.4);
+    ctx.stroke();
+
+    // Mouth expressions
+    ctx.save();
+    ctx.translate(0, 36);
+    if (isHappy) {
+      ctx.fillStyle = '#6b252f';
+      ctx.beginPath();
+      ctx.arc(0, -3, 18, 0, Math.PI, false);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ff8fa3';
+      ctx.beginPath();
+      ctx.arc(0, 9, 10, Math.PI, 0, false);
+      ctx.fill();
+
+      // Cute little single tooth
+      ctx.fillStyle = '#ffffff';
+      drawRoundRect(ctx, -6, -3, 7, 6, 2);
+      ctx.fill();
+    } else if (isYawn) {
+      const openH = 15 + Math.sin((goblin.yawnTimer / 2.5) * Math.PI) * 8;
+      ctx.fillStyle = '#5c222b';
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 13, openH, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (isShock) {
+      ctx.fillStyle = '#5c222b';
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 14, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Comic sweat drop
+      ctx.fillStyle = '#9be8ff';
+      ctx.beginPath();
+      ctx.moveTo(64, -46);
+      ctx.quadraticCurveTo(72, -32, 64, -26);
+      ctx.quadraticCurveTo(56, -32, 64, -46);
+      ctx.fill();
+    } else {
+      // Reluctant wavy pout -> dramatic grumpy frown
+      ctx.strokeStyle = '#2d451e';
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      const frown = 4 + grump * 11;
+      ctx.moveTo(-20, 6);
+      ctx.quadraticCurveTo(-6, 6 - frown, 2, 4 - frown * 0.6);
+      ctx.quadraticCurveTo(12, 2 - frown * 0.8, 20, 7);
+      ctx.stroke();
+
+      // Puffed grumpy cheek line at high grumpiness
+      if (grump > 0.65) {
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(-23, 6, 6, -0.7, 0.7);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Floating happy sparkle or comical steam puff
+    if (isHappy) {
+      drawFourStar(68, -46 + Math.sin(gameTime * 8) * 5, 10, '#ffe66d');
+      drawFourStar(-72, -38 + Math.cos(gameTime * 8) * 5, 8, '#ffb3c6');
+    } else if (grump > 0.82 && !isYawn) {
+      const puffT = (gameTime * 1.4) % 1;
+      ctx.fillStyle = `rgba(255, 255, 255, ${(1 - puffT) * 0.45})`;
+      ctx.beginPath();
+      ctx.arc(54 + puffT * 12, -56 - puffT * 24, 7 + puffT * 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCounterAndBasin() {
+    // Stone Kitchen Wash Counter
+    const counterGrad = ctx.createLinearGradient(0, 478, 0, H);
+    counterGrad.addColorStop(0, '#5a4a66');
+    counterGrad.addColorStop(0.15, '#463952');
+    counterGrad.addColorStop(1, '#2b2236');
+    ctx.fillStyle = counterGrad;
+    drawRoundRect(ctx, 356, 480, 458, 360, 22);
+    ctx.fill();
+
+    // Counter top stone rim
+    ctx.fillStyle = '#736182';
+    drawRoundRect(ctx, 350, 476, 470, 26, 12);
+    ctx.fill();
+
+    // Goblin's animated hands resting on counter / reacting!
+    const isHappy = goblin.happyTimer > 0;
+    const isShock = goblin.shockTimer > 0;
+    const isYawn = goblin.yawnTimer > 0;
+    const handBob = Math.sin(gameTime * 6) * (isHappy ? 9 : 1.5);
+
+    ctx.fillStyle = '#7cb356';
+    ctx.strokeStyle = '#486e2f';
+    ctx.lineWidth = 3;
+
+    if (isShock) {
+      // Hands up near cheeks in comical disbelief!
+      [-58, 58].forEach((dx) => {
+        ctx.beginPath();
+        ctx.ellipse(585 + dx, 365, 17, 21, dx < 0 ? 0.3 : -0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    } else if (isYawn) {
+      // Left hand on counter, right hand politely patting yawning mouth
+      ctx.beginPath();
+      ctx.ellipse(475, 486, 21, 15, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(604, 376 + Math.sin(gameTime * 9) * 3, 18, 15, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // Resting beside the wash-tub (or bouncing happily!)
+      [-115, 115].forEach((dx) => {
+        ctx.beginPath();
+        ctx.ellipse(585 + dx, 486 - Math.abs(handBob), 22, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    }
+
+    // Wooden Wash-Tub around PLATE_CENTER
+    ctx.save();
+    ctx.translate(PLATE_CENTER_X, PLATE_CENTER_Y);
+
+    ctx.fillStyle = 'rgba(15, 8, 22, 0.38)';
+    ctx.beginPath();
+    ctx.arc(0, 12, 152, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer wooden barrel rim
+    ctx.fillStyle = '#7d4f32';
+    ctx.beginPath();
+    ctx.arc(0, 0, 148, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#4d3221';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+
+    // Brass hoop band
+    ctx.strokeStyle = '#c29b57';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, 141, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Soapy warm water inside wash-tub
+    const waterGrad = ctx.createRadialGradient(-25, -25, 15, 0, 0, 132);
+    waterGrad.addColorStop(0, '#7bd5f5');
+    waterGrad.addColorStop(0.75, '#4ba8cf');
+    waterGrad.addColorStop(1, '#337fa3');
+    ctx.fillStyle = waterGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, 132, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Gentle water ripples & permanent corner suds
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.lineWidth = 2.5;
+    const ripR = 85 + Math.sin(gameTime * 2.2) * 8;
+    ctx.beginPath();
+    ctx.arc(0, 0, ripR, 0.3, 1.9);
+    ctx.stroke();
+
+    const sudAngles = [0.4, 0.65, 2.5, 2.75, 3.8, 5.4, 5.65];
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+    sudAngles.forEach((a, i) => {
+      const sr = 118 + (i % 2) * 6;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * sr, Math.sin(a) * sr, 9 + (i % 3) * 3, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.restore();
+
+    // Ceramic Soap Dish on left side of counter
+    ctx.save();
+    ctx.translate(SPONGE_HOME_X, SPONGE_HOME_Y + 8);
+    ctx.fillStyle = 'rgba(18, 10, 24, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 58, 28, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#9ecae1';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 56, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#cde6f5';
+    ctx.beginPath();
+    ctx.ellipse(0, -2, 46, 19, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPlateObject(plate) {
+    if (!plate) return;
+    const sc = plate.scale * (1 + plate.bounceScale);
+
+    ctx.save();
+    ctx.translate(plate.x, plate.y);
+    ctx.scale(sc, sc);
+    ctx.rotate(plate.rot);
+
+    // Drop shadow
+    ctx.fillStyle = 'rgba(15, 18, 35, 0.28)';
+    ctx.beginPath();
+    ctx.arc(0, 9, PLATE_RADIUS + 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer colored ceramic rim
+    ctx.fillStyle = plate.palette.rim;
+    ctx.beginPath();
+    ctx.arc(0, 0, PLATE_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Decorative accent ring
+    ctx.strokeStyle = plate.palette.accent;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, PLATE_RADIUS - 10, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Porcelain inner dish surface
+    const dishGrad = ctx.createRadialGradient(-24, -26, 12, 0, 0, PLATE_RADIUS - 15);
+    dishGrad.addColorStop(0, '#ffffff');
+    dishGrad.addColorStop(0.7, plate.palette.base);
+    dishGrad.addColorStop(1, plate.palette.inner);
+    ctx.fillStyle = dishGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, PLATE_RADIUS - 16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Center recessed ring
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.07)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, PLATE_RADIUS - 38, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Special heirloom star motif on every 10th plate
+    if (plate.palette.special) {
+      drawFourStar(0, 0, 22, 'rgba(224, 168, 30, 0.35)');
+    }
+
+    // Localized remaining dirt texture!
+    if (plate.state === 'entering' || plate.state === 'dirty') {
+      ctx.drawImage(
+        dirtCanvas,
+        -PLATE_RADIUS - 2,
+        -PLATE_RADIUS - 2,
+        (PLATE_RADIUS + 2) * 2,
+        (PLATE_RADIUS + 2) * 2
+      );
+    }
+
+    // Expanding soap foam bubbles while scrubbing
+    for (let i = 0; i < plateFoam.length; i++) {
+      const f = plateFoam[i];
+      const alpha = 1 - Math.pow(f.life / f.maxLife, 2);
+      ctx.fillStyle = ` rgba(255, 255, 255, ${alpha * 0.88})`;
+      ctx.beginPath();
+      ctx.arc(f.lx, f.ly, f.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `hsla(${f.hue}, 85%, 82%, ${alpha * 0.7})`;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(f.lx - f.r * 0.32, f.ly - f.r * 0.32, f.r * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Sparkling Clean ("ピカピカ") sheen & orbiting star glints!
+    if (plate.state === 'clean' || plate.state === 'tossing') {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, PLATE_RADIUS - 2, 0, Math.PI * 2);
+      ctx.clip();
+
+      const sweep = ((gameTime * 150) % 340) - 170;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
+      ctx.beginPath();
+      ctx.moveTo(sweep - 38, -130);
+      ctx.lineTo(sweep + 2, -130);
+      ctx.lineTo(sweep - 62, 130);
+      ctx.lineTo(sweep - 102, 130);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      for (let s = 0; s < 4; s++) {
+        const a = plate.sparklePhase + s * (Math.PI * 0.5);
+        const rr = PLATE_RADIUS - 18;
+        const pulse = 7 + Math.sin(gameTime * 9 + s * 2) * 4;
+        drawFourStar(Math.cos(a) * rr, Math.sin(a) * rr, pulse, '#fff9c4');
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawSponge() {
+    ctx.save();
+    ctx.translate(sponge.x, sponge.y);
+    ctx.rotate(sponge.tilt);
+    ctx.scale(sponge.squish, 2 - sponge.squish);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(20, 14, 28, 0.32)';
+    drawRoundRect(ctx, -46, -24, 92, 62, 18);
+    ctx.fill();
+
+    // Green scrubber base edge
+    ctx.fillStyle = '#489e64';
+    drawRoundRect(ctx, -46, -26, 92, 58, 18);
+    ctx.fill();
+
+    // Fluffy yellow sponge top
+    const spGrad = ctx.createLinearGradient(0, -34, 0, 24);
+    spGrad.addColorStop(0, '#ffe45e');
+    spGrad.addColorStop(1, '#f4be2c');
+    ctx.fillStyle = spGrad;
+    drawRoundRect(ctx, -46, -34, 92, 54, 18);
+    ctx.fill();
+
+    ctx.strokeStyle = '#d49b1a';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Cute sponge pores
+    ctx.fillStyle = '#d99f1e';
+    const pores = [[-26, -18, 5], [-6, -21, 3.5], [18, -15, 5.5], [-16, 2, 4.5], [10, 4, 4], [28, 2, 3.5]];
+    pores.forEach(([px, py, pr]) => {
+      ctx.beginPath();
+      ctx.arc(px, py, pr, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Little soap suds clinging to the sponge
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    [[-38, -26, 9], [-28, -32, 7], [34, 14, 8], [41, 6, 6]].forEach(([bx, by, br]) => {
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.restore();
+  }
+
+  function drawWellBack() {
+    ctx.save();
+    ctx.translate(WELL_X, WELL_Y);
+
+    // Inviting magical aura when a plate is clean and ready to toss!
+    const invite = activePlate && activePlate.state === 'clean';
+    const auraR = invite ? 175 + Math.sin(gameTime * 6) * 12 : 145;
+    const aura = ctx.createRadialGradient(0, -8, 25, 0, -8, auraR);
+    aura.addColorStop(0, invite ? 'rgba(130, 245, 255, 0.45)' : 'rgba(90, 200, 235, 0.2)');
+    aura.addColorStop(1, 'rgba(90, 200, 235, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -8, auraR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wooden well side posts & cute crossbar beam
+    ctx.fillStyle = '#5c3c28';
+    drawRoundRect(ctx, -118, -118, 16, 125, 5);
+    ctx.fill();
+    drawRoundRect(ctx, 102, -118, 16, 125, 5);
+    ctx.fill();
+    drawRoundRect(ctx, -130, -126, 260, 18, 7);
+    ctx.fill();
+
+    // Back half of stone well rim
+    ctx.fillStyle = '#625970';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 134, 62, 0, Math.PI, 0, false);
+    ctx.lineTo(134, 24);
+    ctx.ellipse(0, 24, 134, 62, 0, 0, Math.PI, false);
+    ctx.closePath();
+    ctx.fill();
+
+    // Deep Bottomless Well abyss
+    const abyss = ctx.createRadialGradient(0, 8, 8, 0, 4, 112);
+    abyss.addColorStop(0, '#091829');
+    abyss.addColorStop(0.65, '#112e47');
+    abyss.addColorStop(1, '#1d4d6e');
+    ctx.fillStyle = abyss;
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 112, 48, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Swirling magic water ring down in the abyss
+    ctx.strokeStyle = 'rgba(120, 235, 255, 0.34)';
+    ctx.lineWidth = 3;
+    const sw = (gameTime * 1.6) % (Math.PI * 2);
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 68, 26, 0, sw, sw + Math.PI * 1.3);
+    ctx.stroke();
+
+    if (invite) {
+      ctx.strokeStyle = `rgba(255, 244, 155, ${0.45 + Math.sin(gameTime * 7) * 0.3})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 124, 55, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawWellInteriors() {
+    // Splash droplets from inside well
+    ctx.fillStyle = '#a8f0ff';
+    for (let i = 0; i < wellDroplets.length; i++) {
+      const wd = wellDroplets[i];
+      const alpha = 1 - wd.life / wd.maxLife;
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(wd.x, wd.y, wd.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Rising plate-elevator bubbles floating clean plates to the collection shelves
+    for (let i = 0; i < risingPlates.length; i++) {
+      const rp = risingPlates[i];
+      ctx.save();
+      ctx.translate(rp.x, rp.y);
+
+      // Mini gleaming plate inside bubble
+      ctx.fillStyle = rp.palette.rim;
+      ctx.beginPath();
+      ctx.arc(0, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rp.palette.base;
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Magic soap bubble shell
+      ctx.fillStyle = 'rgba(190, 248, 255, 0.28)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 31, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Plate tumbling into the well
+    if (activePlate && activePlate.state === 'tossing') {
+      drawPlateObject(activePlate);
+    }
+  }
+
+  function drawWellFront() {
+    ctx.save();
+    ctx.translate(WELL_X, WELL_Y);
+
+    // Front mossy cobblestone cylinder wall
+    const wallGrad = ctx.createLinearGradient(-134, 0, 134, 95);
+    wallGrad.addColorStop(0, '#554c63');
+    wallGrad.addColorStop(0.5, '#6b617a');
+    wallGrad.addColorStop(1, '#433b4f');
+    ctx.fillStyle = wallGrad;
+
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 134, 58, 0, 0, Math.PI, false);
+    ctx.lineTo(-134, 82);
+    ctx.ellipse(0, 82, 134, 52, 0, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // Stone brick lines & cute moss patches on front of well
+    ctx.strokeStyle = 'rgba(30, 22, 38, 0.45)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(0, 46, 133, 55, 0, 0.12, Math.PI - 0.12);
+    ctx.stroke();
+
+    [-72, -18, 36, 84].forEach((bx, i) => {
+      ctx.beginPath();
+      ctx.moveTo(bx, 42 + (i % 2) * 32);
+      ctx.lineTo(bx, 74 + (i % 2) * 24);
+      ctx.stroke();
+    });
+
+    // Front top stone lip
+    ctx.strokeStyle = '#8b809c';
+    ctx.lineWidth = 13;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 128, 54, 0, 0.06, Math.PI - 0.06);
+    ctx.stroke();
+
+    // Friendly green cave moss accent
+    ctx.fillStyle = '#5c8f4d';
+    ctx.beginPath();
+    ctx.ellipse(-68, 52, 18, 9, 0.2, 0, Math.PI * 2);
+    ctx.ellipse(76, 78, 15, 7, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawCoinSprite(x, y, tilt = 0, spinScale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+    ctx.scale(spinScale, 1);
+
+    ctx.fillStyle = '#c98a18';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 14, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffd447';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 14, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#fff3a1';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 9.5, 6.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawCoinHoard() {
+    const jigY = Math.sin(hoardJiggle * Math.PI * 4) * hoardJiggle * 6;
+    ctx.save();
+    ctx.translate(0, -Math.abs(jigY));
+
+    // Rustic wooden treasure tray in bottom-right foreground
+    ctx.fillStyle = 'rgba(12, 8, 18, 0.45)';
+    ctx.beginPath();
+    ctx.ellipse(984, 774, 148, 30, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#593825';
+    ctx.beginPath();
+    ctx.ellipse(984, 764, 142, 28, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#3d2417';
+    ctx.beginPath();
+    ctx.ellipse(984, 760, 128, 21, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Underlying golden mound as coin collection grows huge
+    if (totalCoins > 18) {
+      const mh = Math.min(46, (totalCoins - 18) * 0.26);
+      const mg = ctx.createRadialGradient(984, 756 - mh * 0.4, 10, 984, 760, 125);
+      mg.addColorStop(0, '#ffe169');
+      mg.addColorStop(1, '#c98a18');
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.moveTo(868, 762);
+      ctx.quadraticCurveTo(984, 755 - mh * 1.7, 1100, 762);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Individual gleaming collected coins
+    for (let i = 0; i < hoardCoins.length; i++) {
+      const hc = hoardCoins[i];
+      drawCoinSprite(hc.x, hc.y, hc.tilt, 1);
+    }
+
+    // Front lip of wooden treasure tray
+    ctx.strokeStyle = '#85583c';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.ellipse(984, 764, 140, 26, 0, 0.08, Math.PI - 0.08);
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Airborne coins erupting out of the well ("ジャラッ")
+    for (let i = 0; i < flyingCoins.length; i++) {
+      const fc = flyingCoins[i];
+      if (fc.t < 0) continue;
+      const spinScale = Math.max(0.25, Math.abs(Math.cos(fc.spin)));
+      drawCoinSprite(fc.x, fc.y, 0.2, spinScale);
+    }
+  }
+
+  function drawFairies() {
+    for (let i = 0; i < fairies.length; i++) {
+      const f = fairies[i];
+      const bob = Math.sin(f.bobPhase) * 4;
+      const flap = 0.45 + 0.55 * Math.abs(Math.sin(f.wingPhase));
+
+      ctx.save();
+      ctx.translate(f.x, f.y + bob);
+
+      // Soft pastel fairy glow
+      const fg = ctx.createRadialGradient(0, 0, 4, 0, 0, 42);
+      fg.addColorStop(0, f.theme.glow);
+      fg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.arc(0, 0, 42, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Fluttering translucent bubble wings
+      ctx.fillStyle = f.theme.wing;
+      ctx.globalAlpha = 0.82;
+      [-1, 1].forEach((side) => {
+        ctx.save();
+        ctx.scale(side * flap, 1);
+        ctx.beginPath();
+        ctx.ellipse(18, -6, 15, 9, -0.35, 0, Math.PI * 2);
+        ctx.ellipse(14, 7, 11, 7, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+      ctx.globalAlpha = 1;
+
+      // Mini helper sponge held below when scrubbing a dirty plate
+      if (activePlate && activePlate.state === 'dirty') {
+        ctx.fillStyle = '#ffe156';
+        drawRoundRect(ctx, -12, 11, 24, 14, 5);
+        ctx.fill();
+        ctx.strokeStyle = '#d49b1a';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+
+      // Cute round bubble-drop fairy body
+      ctx.fillStyle = f.theme.body;
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Tiny bubble droplet cap
+      ctx.fillStyle = f.theme.hat;
+      ctx.beginPath();
+      ctx.arc(0, -16, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Happy tiny eyes & rosy cheeks
+      ctx.fillStyle = f.theme.cheek;
+      ctx.beginPath();
+      ctx.arc(-8, 3, 3, 0, Math.PI * 2);
+      ctx.arc(8, 3, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#2b2238';
+      ctx.beginPath();
+      ctx.arc(-5, -1, 2.1, 0, Math.PI * 2);
+      ctx.arc(5, -1, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#2b2238';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 2, 3.5, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  function drawAmbientParticles() {
+    // Iridescent floating soap bubbles
+    for (let i = 0; i < ambientBubbles.length; i++) {
+      const b = ambientBubbles[i];
+      const fade = b.life > b.maxLife - 0.6 ? (b.maxLife - b.life) / 0.6 : Math.min(1, b.life * 3);
+      ctx.save();
+      ctx.globalAlpha = clamp(fade, 0, 1);
+      ctx.fillStyle = `hsla(${b.hue}, 80%, 88%, 0.18)`;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `hsla(${b.hue}, 90%, 85%, 0.72)`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.34, b.y - b.r * 0.34, b.r * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Sparkles
+    for (let i = 0; i < sparkles.length; i++) {
+      const sp = sparkles[i];
+      const alpha = 1 - sp.life / sp.maxLife;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      drawFourStar(sp.x, sp.y, sp.size * alpha, sp.color);
+      ctx.restore();
+    }
+  }
+
+  function drawVisualOnboardingHint() {
+    // Purely visual gentle hand gesture hint ONLY on the first 2 plates if child pauses (zero text!)
+    if (washedCount >= 2 || fairies.length > 0) return;
+
+    let hx = 0;
+    let hy = 0;
+    let press = 1;
+    let show = false;
+
+    if (!activePlate && idleTime > 1.2) {
+      // Hint 1: Tap the dirty dish mountain
+      show = true;
+      const t = (gameTime * 1.4) % 1;
+      hx = 265;
+      hy = 460 - Math.sin(t * Math.PI) * 18;
+      press = t < 0.35 ? 0.88 : 1.0;
+
+      if (t < 0.45) {
+        ctx.strokeStyle = `rgba(255, 245, 175, ${(0.45 - t) * 1.6})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(265, 455, 18 + t * 75, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else if (activePlate && activePlate.state === 'dirty' && !sponge.active && idleTime > 1.6) {
+      // Hint 2: Rub across the dirty plate with the sponge
+      show = true;
+      const a = gameTime * 3.4;
+      hx = PLATE_CENTER_X + Math.cos(a) * 58;
+      hy = PLATE_CENTER_Y + Math.sin(a * 2) * 34;
+      press = 0.92;
+    } else if (
+      activePlate &&
+      activePlate.state === 'clean' &&
+      plateDragPointerId === null &&
+      activePlate.cleanTime > 1.2
+    ) {
+      // Hint 3: Drag the sparkling clean plate into the glowing Bottomless Well
+      show = true;
+      const t = (gameTime * 0.85) % 1;
+      const ease = t * t * (3 - 2 * t);
+      hx = lerp(PLATE_CENTER_X, WELL_X, ease);
+      hy = lerp(PLATE_CENTER_Y, WELL_Y - 6, ease) - Math.sin(t * Math.PI) * 70;
+      press = 0.92;
+
+      // Soft dotted arc trail toward well
+      ctx.fillStyle = 'rgba(255, 245, 175, 0.45)';
+      for (let d = 1; d <= 6; d++) {
+        const dtStep = d / 7;
+        const dx = lerp(PLATE_CENTER_X, WELL_X, dtStep);
+        const dy = lerp(PLATE_CENTER_Y, WELL_Y - 6, dtStep) - Math.sin(dtStep * Math.PI) * 70;
+        ctx.beginPath();
+        ctx.arc(dx, dy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (!show) return;
+
+    // Friendly cartoon pointer glove icon (no text)
+    ctx.save();
+    ctx.translate(hx + 10, hy + 16);
+    ctx.scale(press, press);
+    ctx.rotate(-0.35);
+    ctx.globalAlpha = 0.86;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#3a2c4a';
+    ctx.lineWidth = 3;
+
+    drawRoundRect(ctx, -6, -24, 12, 24, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(2, 4, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawSoundToggleIcon() {
+    ctx.save();
+    ctx.translate(1132, 46);
+
+    ctx.fillStyle = 'rgba(35, 26, 48, 0.65)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 23, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Speaker cone icon
+    ctx.fillStyle = SoundFX.muted ? '#9e95ad' : '#ffe89e';
+    ctx.beginPath();
+    ctx.moveTo(-11, -5);
+    ctx.lineTo(-4, -5);
+    ctx.lineTo(3, -11);
+    ctx.lineTo(3, 11);
+    ctx.lineTo(-4, 5);
+    ctx.lineTo(-11, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (SoundFX.muted) {
+      ctx.strokeStyle = '#ff7b89';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(7, -5);
+      ctx.lineTo(15, 5);
+      ctx.moveTo(15, -5);
+      ctx.lineTo(7, 5);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ffe89e';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(4, 0, 6, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 0, 11, -0.75, 0.75);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ==================== RENDER PIPELINE ====================
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Fill outer background cleanly
+    ctx.fillStyle = '#171120';
+    ctx.fillRect(0, 0, screenW, screenH);
+
+    // Transform into centered 1180 x 820 logical world
+    ctx.translate(viewX, viewY);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. Pre-rendered cave kitchen masonry & wooden shelves (with padding for wide/tall screens)
+    ctx.drawImage(bgCanvas, -BG_PAD, -BG_PAD);
+
+    // 2. Warm flickering torches
+    drawTorchFlames();
+
+    // 3. Towering Dirty Dish Mountain & rolling replenishment plates
+    drawDishMountain();
+
+    // 4. Upper Clothesline & swaying single-sock collection
+    drawClothesline();
+
+    // 5. Visual Milestone Bubble Buds (10 / 30 / 60)
+    drawFairyMilestoneBuds();
+
+    // 6. Clean Plate Collection Hutch stacks
+    drawCollectionShelves();
+
+    // 7. Goblin behind stone wash-counter
+    drawGoblinBody();
+
+    // 8. Wash Counter, Goblin's front hands, Wooden Wash-Tub, Soap Dish
+    drawCounterAndBasin();
+
+    // 9. Active Plate (drawn in basin unless currently being dragged over the well!)
+    const isDraggingClean = activePlate && activePlate.state === 'clean' && plateDragPointerId !== null;
+    if (activePlate && activePlate.state !== 'tossing' && !isDraggingClean) {
+      drawPlateObject(activePlate);
+    }
+
+    // 10. Bottomless Well (2.5D layered back -> splashes/falling plate/bubbles -> front stone wall)
+    drawWellBack();
+    drawWellInteriors();
+    drawWellFront();
+
+    // 11. Overflowing Golden Coin Collection Hoard & airborne coins
+    drawCoinHoard();
+
+    // 12. Sponge (drawn above plate so scrubbing feels immediate)
+    drawSponge();
+
+    // 13. Dragged clean plate on top of everything when carried by child
+    if (isDraggingClean) {
+      drawPlateObject(activePlate);
+    }
+
+    // 14. Bubble Fairies
+    drawFairies();
+
+    // 15. Floating soap bubbles & sparkles
+    drawAmbientParticles();
+
+    // 16. Zero-text visual hand hint (first 2 plates only) & corner sound icon
+    drawVisualOnboardingHint();
+    drawSoundToggleIcon();
+
+    ctx.restore();
+  }
+
+  // ==================== RESIZE & MAIN LOOP ====================
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    screenW = window.innerWidth;
+    screenH = window.innerHeight;
+    canvas.width = Math.round(screenW * dpr);
+    canvas.height = Math.round(screenH * dpr);
+
+    viewScale = Math.min(screenW / W, screenH / H);
+    viewX = (screenW - W * viewScale) * 0.5;
+    viewY = (screenH - H * viewScale) * 0.5;
+  }
+
+  window.addEventListener('resize', resize);
+
+  buildBackground();
+  initMountain();
+  resize();
+
+  // Seed a few gentle floating bubbles right at launch
+  for (let i = 0; i < 10; i++) {
+    spawnAmbientBubble(rand(350, 950), rand(220, 680), rand(8, 18));
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
