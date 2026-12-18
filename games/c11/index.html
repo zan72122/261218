@@ -1,0 +1,2846 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ティッシュをぬく</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #F6EFE2;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // 基準論理サイズ（iPad Pro 2020 横画面 1180x820 に最適化）
+  const LW = 1180;
+  const LH = 820;
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+  let visibleMinX = -200;
+  let visibleMaxX = LW + 200;
+  let visibleMinY = -60;
+  let visibleMaxY = LH + 60;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const sw = window.innerWidth;
+    const sh = window.innerHeight;
+    canvas.width = Math.round(sw * dpr);
+    canvas.height = Math.round(sh * dpr);
+
+    viewScale = Math.min(sw / LW, sh / LH);
+    viewOffsetX = (sw - LW * viewScale) * 0.5;
+    viewOffsetY = (sh - LH * viewScale) * 0.5;
+
+    visibleMinX = -viewOffsetX / viewScale - 20;
+    visibleMaxX = LW + viewOffsetX / viewScale + 20;
+    visibleMinY = -viewOffsetY / viewScale - 20;
+    visibleMaxY = LH + viewOffsetY / viewScale + 20;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToLogical(cx, cy) {
+    return {
+      x: (cx - viewOffsetX) / viewScale,
+      y: (cy - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================
+  // Web Audio API 手続き合成サウンドエンジン（優しい音量）
+  // =========================================================
+  const Sound = (() => {
+    let actx = null;
+    let masterGain = null;
+    let noiseBuffer = null;
+    let pinkBuffer = null;
+    let windSource = null;
+    let windFilter = null;
+    let windGain = null;
+    let unlocked = false;
+
+    let lastPullSoundTime = 0;
+    let lastLandSoundTime = 0;
+    let lastRustleTime = 0;
+
+    function createNoiseBuffers(context) {
+      const sr = context.sampleRate;
+      const len = sr * 2;
+      noiseBuffer = context.createBuffer(1, len, sr);
+      pinkBuffer = context.createBuffer(1, len, sr);
+      const white = noiseBuffer.getChannelData(0);
+      const pink = pinkBuffer.getChannelData(0);
+
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        white[i] = w;
+        b0 = 0.99886 * b0 + w * 0.0555179;
+        b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.96900 * b2 + w * 0.1538520;
+        b3 = 0.86650 * b3 + w * 0.3104856;
+        b4 = 0.55000 * b4 + w * 0.5329522;
+        b5 = -0.7616 * b5 - w * 0.0168980;
+        pink[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.045;
+        b6 = w * 0.115926;
+      }
+    }
+
+    function init() {
+      if (actx) {
+        if (actx.state === 'suspended') {
+          actx.resume();
+        }
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = new AC();
+      masterGain = actx.createGain();
+      masterGain.gain.value = 0.22;
+      masterGain.connect(actx.destination);
+
+      createNoiseBuffers(actx);
+
+      // 扇風機用の連続した優しい風音ノード
+      windSource = actx.createBufferSource();
+      windSource.buffer = pinkBuffer;
+      windSource.loop = true;
+
+      windFilter = actx.createBiquadFilter();
+      windFilter.type = 'lowpass';
+      windFilter.frequency.value = 260;
+      windFilter.Q.value = 0.8;
+
+      windGain = actx.createGain();
+      windGain.gain.value = 0.0;
+
+      windSource.connect(windFilter);
+      windFilter.connect(windGain);
+      windGain.connect(masterGain);
+      windSource.start(0);
+
+      // iOSサイレント解除用ダミー発音
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      g.gain.value = 0.0001;
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start();
+      osc.stop(actx.currentTime + 0.02);
+
+      unlocked = true;
+    }
+
+    // シュッと抜ける音
+    function playPull(isAuto = false, rateScale = 1) {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      const minGap = isAuto ? 0.075 : 0.035;
+      if (now - lastPullSoundTime < minGap) return;
+      lastPullSoundTime = now;
+
+      const src = actx.createBufferSource();
+      src.buffer = noiseBuffer;
+      const pitchJitter = 0.9 + Math.random() * 0.24;
+      src.playbackRate.value = pitchJitter;
+
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass';
+      const startFreq = (850 + Math.random() * 220) * pitchJitter;
+      const endFreq = (2100 + Math.random() * 400) * pitchJitter;
+      bp.frequency.setValueAtTime(startFreq, now);
+      bp.frequency.exponentialRampToValueAtTime(endFreq, now + 0.09);
+      bp.Q.value = 1.6;
+
+      const hp = actx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 420;
+
+      const gain = actx.createGain();
+      const peak = isAuto ? Math.max(0.035, 0.11 / Math.sqrt(rateScale)) : 0.22;
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(peak, now + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.13);
+
+      src.connect(bp);
+      bp.connect(hp);
+      hp.connect(gain);
+      gain.connect(masterGain);
+
+      src.start(now);
+      src.stop(now + 0.14);
+    }
+
+    // 引っ張っている最中の微かな紙の擦れ音
+    function playRustle(speed) {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      if (now - lastRustleTime < 0.06) return;
+      lastRustleTime = now;
+
+      const src = actx.createBufferSource();
+      src.buffer = pinkBuffer;
+
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 900 + Math.min(800, speed * 18);
+      bp.Q.value = 1.4;
+
+      const gain = actx.createGain();
+      const vol = Math.min(0.07, speed * 0.004);
+      gain.gain.setValueAtTime(0.0005, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.07);
+
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(masterGain);
+
+      src.start(now);
+      src.stop(now + 0.075);
+    }
+
+    // ふわりと落ちる優しい音
+    function playLand() {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      if (now - lastLandSoundTime < 0.11) return;
+      lastLandSoundTime = now;
+
+      const src = actx.createBufferSource();
+      src.buffer = pinkBuffer;
+
+      const lp = actx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(620, now);
+      lp.frequency.exponentialRampToValueAtTime(240, now + 0.11);
+
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(0.0005, now);
+      gain.gain.linearRampToValueAtTime(0.045, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.12);
+
+      src.connect(lp);
+      lp.connect(gain);
+      gain.connect(masterGain);
+
+      src.start(now);
+      src.stop(now + 0.13);
+    }
+
+    // 節目（20枚・50枚・100枚）の優しい木琴風チャイム
+    function playMilestone(tier) {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      const notes = tier === 1
+        ? [523.25, 659.25, 783.99]
+        : tier === 2
+        ? [523.25, 659.25, 783.99, 1046.5]
+        : [523.25, 659.25, 783.99, 987.77, 1046.5];
+
+      notes.forEach((freq, idx) => {
+        const t = now + idx * 0.085;
+        const osc = actx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+
+        const gain = actx.createGain();
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.linearRampToValueAtTime(0.14, t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.45);
+
+        osc.connect(gain);
+        gain.connect(masterGain);
+        osc.start(t);
+        osc.stop(t + 0.48);
+      });
+    }
+
+    // 子猫の優しい鳴き声風シンセ音
+    function playMeow() {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(640, now);
+      osc.frequency.exponentialRampToValueAtTime(920, now + 0.09);
+      osc.frequency.exponentialRampToValueAtTime(560, now + 0.28);
+
+      const lp = actx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 1600;
+
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.30);
+
+      osc.connect(lp);
+      lp.connect(gain);
+      gain.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.32);
+    }
+
+    // 大人の手がひょっこり現れるコミカルな音
+    function playHandAppear() {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      const freqs = [330, 293.66];
+      freqs.forEach((f, i) => {
+        const t = now + i * 0.12;
+        const osc = actx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+
+        const g = actx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.10, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+
+        osc.connect(g);
+        g.connect(masterGain);
+        osc.start(t);
+        osc.stop(t + 0.18);
+      });
+    }
+
+    // 大人の手をタップして追い払った時のコミカルな「ぽよよ〜ん♪」
+    function playHandSwat() {
+      if (!unlocked || !actx) return;
+      const now = actx.currentTime;
+      const osc = actx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(260, now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(380, now + 0.22);
+      osc.frequency.exponentialRampToValueAtTime(740, now + 0.32);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.17, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.36);
+    }
+
+    // 扇風機の風の環境音更新
+    function updateWind(fanPower, time) {
+      if (!unlocked || !actx || !windGain || !windFilter) return;
+      const targetVol = fanPower <= 0.01 ? 0.0 : Math.min(0.14, 0.045 + fanPower * 0.055);
+      const wave = Math.sin(time * (1.3 + fanPower * 0.9)) * 0.5 + 0.5;
+      const targetFreq = 220 + fanPower * 170 + wave * (55 + fanPower * 65);
+
+      windGain.gain.setTargetAtTime(targetVol, actx.currentTime, 0.15);
+      windFilter.frequency.setTargetAtTime(targetFreq, actx.currentTime, 0.12);
+    }
+
+    return {
+      init,
+      playPull,
+      playRustle,
+      playLand,
+      playMilestone,
+      playMeow,
+      playHandAppear,
+      playHandSwat,
+      updateWind
+    };
+  })();
+
+  // =========================================================
+  // 積もるティッシュの山システム（オフスクリーン焼き込み＋ハイトマップ）
+  // 何百枚・何千枚出ても描画負荷が一定で60fpsを維持
+  // =========================================================
+  const PILE_W = 1680;
+  const PILE_H = 920;
+  const PILE_OX = 250; // 論理x=0 が pileCanvas上の x=250
+  const PILE_OY = 50;  // 論理y=0 が pileCanvas上の y=50
+  const COLS = 168;    // 10px刻みハイトマップ
+  const FLOOR_START_Y = 768;
+  const MAX_PILE_TOP_Y = 335; // 部屋の大半が白い海になる高さ上限（以降は圧縮沈み込みで無限継続）
+
+  const pileCanvas = document.createElement('canvas');
+  pileCanvas.width = PILE_W;
+  pileCanvas.height = PILE_H;
+  const pileCtx = pileCanvas.getContext('2d');
+
+  const pileTempCanvas = document.createElement('canvas');
+  pileTempCanvas.width = PILE_W;
+  pileTempCanvas.height = PILE_H;
+  const pileTempCtx = pileTempCanvas.getContext('2d');
+
+  const pileHeights = new Float32Array(COLS + 1);
+  for (let i = 0; i <= COLS; i++) {
+    pileHeights[i] = FLOOR_START_Y;
+  }
+
+  let shiftAccumulator = 0;
+  // 山の表面でそよ風に揺れるティッシュ端の装飾ポイント
+  const surfaceFlutters = [];
+  for (let i = 0; i < 26; i++) {
+    surfaceFlutters.push({
+      col: Math.floor(18 + (i / 26) * 132),
+      phase: Math.random() * Math.PI * 2,
+      size: 20 + Math.random() * 18,
+      tilt: (Math.random() - 0.5) * 0.6,
+      active: false
+    });
+  }
+
+  function logicalXToCol(lx) {
+    const px = lx + PILE_OX;
+    return Math.max(0, Math.min(COLS, Math.round(px / 10)));
+  }
+
+  function getFloorPileY(lx) {
+    const px = lx + PILE_OX;
+    const fCol = Math.max(0, Math.min(COLS - 0.001, px / 10));
+    const c0 = Math.floor(fCol);
+    const c1 = Math.min(COLS, c0 + 1);
+    const t = fCol - c0;
+    return pileHeights[c0] * (1 - t) + pileHeights[c1] * t;
+  }
+
+  function getSmoothedPileY(lx, halfCols = 8) {
+    const center = logicalXToCol(lx);
+    let sum = 0;
+    let weightSum = 0;
+    for (let dc = -halfCols; dc <= halfCols; dc++) {
+      const c = Math.max(0, Math.min(COLS, center + dc));
+      const w = 1 - Math.abs(dc) / (halfCols + 1);
+      sum += pileHeights[c] * w;
+      weightSum += w;
+    }
+    return sum / weightSum;
+  }
+
+  function shiftPileDown(pxAmount) {
+    const shift = Math.round(pxAmount);
+    if (shift <= 0) return;
+
+    pileTempCtx.clearRect(0, 0, PILE_W, PILE_H);
+    pileTempCtx.drawImage(pileCanvas, 0, 0);
+
+    pileCtx.clearRect(0, 0, PILE_W, PILE_H);
+    pileCtx.drawImage(pileTempCanvas, 0, shift);
+
+    for (let i = 0; i <= COLS; i++) {
+      pileHeights[i] = Math.min(FLOOR_START_Y, pileHeights[i] + shift);
+    }
+  }
+
+  function bakeTissueToPile(t) {
+    const px = t.x + PILE_OX;
+    const py = t.y + PILE_OY;
+    const w = t.size * 1.18;
+    const h = t.size * 0.56;
+
+    // 床の山に着地した場合は山の隙間を防ぐふんわり下地クッションを描き足す
+    if (!t.onTable || getFloorPileY(t.x) <= 600) {
+      const col = logicalXToCol(t.x);
+      const currentH = pileHeights[col] + PILE_OY;
+      if (py <= currentH + 28) {
+        const fillGrad = pileCtx.createLinearGradient(px, py - h * 0.4, px, Math.min(PILE_H, py + 75));
+        fillGrad.addColorStop(0, 'rgba(252, 253, 255, 0.96)');
+        fillGrad.addColorStop(0.5, 'rgba(241, 244, 249, 0.96)');
+        fillGrad.addColorStop(1, 'rgba(232, 236, 243, 0.98)');
+        pileCtx.fillStyle = fillGrad;
+        pileCtx.beginPath();
+        pileCtx.moveTo(px - w * 0.95, Math.min(PILE_H, py + 65));
+        pileCtx.quadraticCurveTo(px - w * 0.6, py - h * 0.25, px, py - h * 0.35);
+        pileCtx.quadraticCurveTo(px + w * 0.6, py - h * 0.25, px + w * 0.95, Math.min(PILE_H, py + 65));
+        pileCtx.closePath();
+        pileCtx.fill();
+      }
+    }
+
+    // 1枚ごとのリアルで柔らかいティッシュの重なりと落ち影を焼き込む
+    pileCtx.save();
+    pileCtx.translate(px, py);
+    pileCtx.rotate(t.landAngle);
+
+    // 落ち影
+    pileCtx.fillStyle = 'rgba(182, 192, 208, 0.26)';
+    pileCtx.beginPath();
+    pileCtx.ellipse(2, 5, w * 0.66, h * 0.42, 0, 0, Math.PI * 2);
+    pileCtx.fill();
+
+    // くしゃっとふんわり折れた白いティッシュ本体
+    const grad = pileCtx.createLinearGradient(-w * 0.5, -h * 0.6, w * 0.5, h * 0.5);
+    grad.addColorStop(0, '#FFFFFF');
+    grad.addColorStop(0.55, '#F9FBFE');
+    grad.addColorStop(1, '#E7ECF4');
+    pileCtx.fillStyle = grad;
+
+    const fold1 = t.foldSeed1;
+    const fold2 = t.foldSeed2;
+
+    pileCtx.beginPath();
+    pileCtx.moveTo(-w * 0.65, h * 0.18);
+    pileCtx.quadraticCurveTo(-w * 0.35, -h * (0.72 + fold1 * 0.25), 0, -h * (0.35 - fold2 * 0.2));
+    pileCtx.quadraticCurveTo(w * 0.35, -h * (0.78 - fold1 * 0.2), w * 0.66, h * 0.15);
+    pileCtx.quadraticCurveTo(w * 0.22, h * (0.48 + fold2 * 0.15), -w * 0.05, h * 0.32);
+    pileCtx.quadraticCurveTo(-w * 0.38, h * 0.48, -w * 0.65, h * 0.18);
+    pileCtx.closePath();
+    pileCtx.fill();
+
+    // 柔らかいハイライト折り目線
+    pileCtx.strokeStyle = 'rgba(210, 218, 232, 0.55)';
+    pileCtx.lineWidth = 1.3;
+    pileCtx.stroke();
+
+    pileCtx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    pileCtx.lineWidth = 1.5;
+    pileCtx.beginPath();
+    pileCtx.moveTo(-w * 0.36, -h * 0.15);
+    pileCtx.quadraticCurveTo(0, -h * 0.45, w * 0.34, -h * 0.12);
+    pileCtx.stroke();
+
+    pileCtx.restore();
+
+    // ハイトマップの上昇更新（序盤はしっかり積み上がり、家具が少しずつ埋もれていく）
+    if (!t.onTable || getFloorPileY(t.x) <= 600) {
+      const col = logicalXToCol(t.x);
+      // 枚数に応じた1枚あたりの山の上昇量（20枚・50枚・100枚・300枚の節目に美しく対応）
+      let rise = 5.4;
+      if (state.totalPulled > 25) rise = 4.2;
+      if (state.totalPulled > 65) rise = 3.1;
+      if (state.totalPulled > 140) rise = 2.1;
+      if (state.totalPulled > 280) rise = 1.35;
+
+      const spread = 13;
+      for (let dc = -spread; dc <= spread; dc++) {
+        const c = col + dc;
+        if (c >= 0 && c <= COLS) {
+          const norm = dc / spread;
+          const bell = Math.exp(-norm * norm * 2.4);
+          pileHeights[c] -= rise * bell;
+        }
+      }
+
+      // 隣り合うセルをなだらかに整える（自然な山の傾斜）
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 1; i < COLS; i++) {
+          pileHeights[i] = pileHeights[i] * 0.6 + (pileHeights[i - 1] + pileHeights[i + 1]) * 0.2;
+        }
+      }
+
+      // 表面の揺れるティッシュ端を有効化
+      for (let i = 0; i < surfaceFlutters.length; i++) {
+        const sf = surfaceFlutters[i];
+        if (Math.abs(sf.col - col) <= 8 && pileHeights[sf.col] < FLOOR_START_Y - 12) {
+          sf.active = true;
+        }
+      }
+
+      // 画面上限高さまで積もったら少しずつ圧縮沈降させ、永遠に新しい山が積もり続けるようにする
+      let minTop = FLOOR_START_Y;
+      for (let i = 20; i <= COLS - 20; i++) {
+        if (pileHeights[i] < minTop) minTop = pileHeights[i];
+      }
+      if (minTop < MAX_PILE_TOP_Y) {
+        shiftAccumulator += (MAX_PILE_TOP_Y - minTop) * 0.65;
+        if (shiftAccumulator >= 2) {
+          const s = Math.floor(shiftAccumulator);
+          shiftAccumulator -= s;
+          shiftPileDown(s);
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // ゲーム全体の状態管理
+  // =========================================================
+  const TABLE_TOP_Y = 588;
+
+  const state = {
+    time: 0,
+    totalPulled: 0,
+    manualPulled: 0,
+    idleTime: 0,
+
+    // マイルストーン解放状態（20枚: 扇風機、50枚: 子猫、100枚: 強風＆全力掘り出し）
+    fanUnlocked: false,
+    kittenUnlocked: false,
+    turboUnlocked: false,
+
+    // ティッシュ箱
+    boxX: 590,
+    baseBoxY: TABLE_TOP_Y - 2,
+    boxY: TABLE_TOP_Y - 2,
+    boxBounce: 0,
+    boxBounceVel: 0,
+
+    // 箱の口から顔を出している待機ティッシュ
+    standby: {
+      pull: 0,        // 0.0 〜 1.0
+      pullX: 0,       // 左右への引っ張り傾き
+      popAnim: 1,     // 新しいティッシュが顔を出すバネアニメ
+      swayPhase: 0,
+      tipAngle: 0
+    },
+
+    // 扇風機（20枚で登場）
+    fan: {
+      x: -140,
+      targetX: 205,
+      y: TABLE_TOP_Y + 4,
+      bladeAngle: 0,
+      bladeSpeed: 0,
+      oscPhase: 0,
+      tapBoost: 0,
+      windPower: 0,
+      autoTimer: 0
+    },
+
+    // 子猫（50枚で登場）
+    kitten: {
+      appearProgress: 0, // 0 -> 1 で飛び乗る
+      x: 752,
+      y: TABLE_TOP_Y - 2,
+      digPhase: 0,
+      lastDigHalf: -1,
+      blinkTimer: 2.2,
+      blinking: 0,
+      earTwitch: 0,
+      happyTimer: 0,
+      meowCooldown: 5
+    },
+
+    // 止めに来る大人の手
+    hand: {
+      mode: 'IDLE', // 'IDLE' | 'APPROACHING' | 'BLOCKING' | 'SWATTED'
+      cooldown: 11,
+      side: 'right', // 'left' | 'right' | 'top'
+      x: 0,
+      y: 0,
+      startX: 0,
+      startY: 0,
+      progress: 0,
+      blockTimer: 0,
+      wagPhase: 0,
+      swatTime: 0,
+      swatStartX: 0,
+      swatStartY: 0
+    }
+  };
+
+  // 背景環境オブジェクト（放置中も常に動き続ける世界）
+  const clouds = [
+    { x: 160, y: 145, scale: 0.9, speed: 7.5 },
+    { x: 310, y: 195, scale: 0.68, speed: 5.2 },
+    { x: 420, y: 132, scale: 0.78, speed: 6.4 }
+  ];
+
+  const bird = {
+    x: 90,
+    y: 165,
+    timer: 3.5,
+    active: false,
+    wingPhase: 0
+  };
+
+  const dustMotes = [];
+  for (let i = 0; i < 22; i++) {
+    dustMotes.push({
+      x: 150 + Math.random() * 380,
+      y: 100 + Math.random() * 440,
+      r: 1.5 + Math.random() * 2.5,
+      phase: Math.random() * Math.PI * 2,
+      speedY: -4 - Math.random() * 7
+    });
+  }
+
+  const windLines = [];
+  const particles = [];
+  const flyingTissues = [];
+  const MAX_FLYING_TISSUES = 165;
+
+  // =========================================================
+  // ティッシュ放出・エフェクト生成
+  // =========================================================
+  function checkMilestones() {
+    if (!state.fanUnlocked && state.totalPulled >= 20) {
+      state.fanUnlocked = true;
+      Sound.playMilestone(1);
+      spawnCelebration(220, state.boxY - 70, '#7FD1F5');
+    }
+    if (!state.kittenUnlocked && state.totalPulled >= 50) {
+      state.kittenUnlocked = true;
+      Sound.playMilestone(2);
+      setTimeout(() => Sound.playMeow(), 260);
+      spawnCelebration(750, state.boxY - 70, '#FFB978');
+    }
+    if (!state.turboUnlocked && state.totalPulled >= 100) {
+      state.turboUnlocked = true;
+      Sound.playMilestone(3);
+      state.kitten.happyTimer = 4.0;
+      spawnCelebration(state.boxX, state.boxY - 110, '#FFE066');
+    }
+  }
+
+  function getAutoRateScale() {
+    if (!state.fanUnlocked) return 1;
+    let rate = 1.3;
+    if (state.kittenUnlocked) rate += 2.6;
+    if (state.turboUnlocked) {
+      const extra = Math.min(10, (state.totalPulled - 100) * 0.035);
+      rate += 4.5 + extra;
+    }
+    return rate;
+  }
+
+  function pullOneTissue(opts = {}) {
+    const {
+      vx = (Math.random() - 0.5) * 90,
+      vy = -340 - Math.random() * 140,
+      offsetX = 0,
+      isAuto = false,
+      countScore = true
+    } = opts;
+
+    if (countScore) {
+      state.totalPulled++;
+      if (!isAuto) state.manualPulled++;
+      checkMilestones();
+    }
+
+    // 箱のぷるんとしたバウンド演出
+    state.boxBounceVel = -135;
+    state.standby.pull = 0;
+    state.standby.pullX = 0;
+    state.standby.popAnim = 0.05;
+
+    Sound.playPull(isAuto, getAutoRateScale());
+
+    // すでに大量のティッシュが空中に舞っている場合は一番古いものを先に着地焼き込みして軽快さを保つ
+    if (flyingTissues.length >= MAX_FLYING_TISSUES) {
+      const oldest = flyingTissues.shift();
+      oldest.y = oldest.targetY;
+      bakeTissueToPile(oldest);
+    }
+
+    const windBoostX = state.fan.windPower * (110 + Math.random() * 130);
+    const windBoostY = -state.fan.windPower * (45 + Math.random() * 75);
+
+    // 序盤はテーブルの上にも床にもバランスよく降り積もる
+    const floorYNow = getFloorPileY(state.boxX);
+    const onTable = floorYNow > TABLE_TOP_Y + 8 && Math.random() < 0.24;
+    const depth = Math.random(); // 床の奥〜手前の散らばり
+
+    flyingTissues.push({
+      x: state.boxX + offsetX + (Math.random() - 0.5) * 22,
+      y: state.boxY - 72,
+      vx: vx + windBoostX,
+      vy: vy + windBoostY,
+      size: 62 + Math.random() * 14,
+      angle: (Math.random() - 0.5) * 0.5,
+      angVel: (Math.random() - 0.5) * 3.5,
+      flutterPhase: Math.random() * Math.PI * 2,
+      flutterSpeed: 4.5 + Math.random() * 3.5,
+      swayPhase: Math.random() * Math.PI * 2,
+      swayAmp: 75 + Math.random() * 65,
+      flipPhase: Math.random() * Math.PI * 2,
+      flipSpeed: 2.0 + Math.random() * 2.8,
+      age: 0,
+      onTable,
+      depth,
+      targetY: FLOOR_START_Y,
+      landAngle: (Math.random() - 0.5) * 0.36,
+      foldSeed1: Math.random(),
+      foldSeed2: Math.random()
+    });
+  }
+
+  function spawnCelebration(x, y, color) {
+    const palette = [color, '#FFF3B0', '#FFB5C2', '#A8E6CF'];
+    for (let i = 0; i < 18; i++) {
+      const ang = (Math.PI * 2 * i) / 18 + Math.random() * 0.25;
+      const spd = 90 + Math.random() * 150;
+      particles.push({
+        type: 'star',
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 50,
+        size: 7 + Math.random() * 7,
+        rot: Math.random() * Math.PI,
+        rotSpd: (Math.random() - 0.5) * 5,
+        color: palette[i % palette.length],
+        life: 0,
+        maxLife: 0.75 + Math.random() * 0.35
+      });
+    }
+  }
+
+  function spawnSwatEffect(x, y) {
+    particles.push({
+      type: 'ring',
+      x,
+      y,
+      size: 16,
+      maxSize: 95,
+      color: '#FFD166',
+      life: 0,
+      maxLife: 0.35
+    });
+    const colors = ['#FFD166', '#FF9F9F', '#9EE6CF', '#FFF'];
+    for (let i = 0; i < 12; i++) {
+      const ang = (Math.PI * 2 * i) / 12;
+      const spd = 110 + Math.random() * 110;
+      particles.push({
+        type: 'star',
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 6 + Math.random() * 6,
+        rot: Math.random() * Math.PI,
+        rotSpd: (Math.random() - 0.5) * 7,
+        color: colors[i % colors.length],
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.2
+      });
+    }
+  }
+
+  function spawnHeart(x, y) {
+    for (let i = 0; i < 3; i++) {
+      particles.push({
+        type: 'heart',
+        x: x + (i - 1) * 18,
+        y: y - Math.abs(i - 1) * 6,
+        vx: (i - 1) * 22,
+        vy: -65 - Math.random() * 30,
+        size: 9 + Math.random() * 4,
+        color: '#FF8FA3',
+        life: 0,
+        maxLife: 0.85
+      });
+    }
+  }
+
+  // =========================================================
+  // 大人の手の制御（コミカルに登場し、タップで軽くはたいて追い払う）
+  // =========================================================
+  function startAdultHand() {
+    const sides = ['left', 'right', 'top'];
+    const side = sides[Math.floor(Math.random() * sides.length)];
+    state.hand.side = side;
+    state.hand.mode = 'APPROACHING';
+    state.hand.progress = 0;
+    state.hand.blockTimer = 0;
+    state.hand.wagPhase = 0;
+
+    if (side === 'left') {
+      state.hand.startX = visibleMinX - 80;
+      state.hand.startY = Math.max(190, state.boxY - 165);
+    } else if (side === 'right') {
+      state.hand.startX = visibleMaxX + 80;
+      state.hand.startY = Math.max(190, state.boxY - 175);
+    } else {
+      state.hand.startX = state.boxX + (Math.random() < 0.5 ? -80 : 80);
+      state.hand.startY = visibleMinY - 90;
+    }
+    state.hand.x = state.hand.startX;
+    state.hand.y = state.hand.startY;
+    Sound.playHandAppear();
+  }
+
+  function swatAdultHand(tapX, tapY) {
+    if (state.hand.mode !== 'APPROACHING' && state.hand.mode !== 'BLOCKING') return false;
+    state.hand.mode = 'SWATTED';
+    state.hand.swatTime = 0;
+    state.hand.swatStartX = state.hand.x;
+    state.hand.swatStartY = state.hand.y;
+
+    Sound.playHandSwat();
+    spawnSwatEffect(tapX, tapY);
+
+    // 追い払った瞬間に気持ちよくティッシュがポンポンッと飛び出すご褒美
+    for (let i = 0; i < 3; i++) {
+      pullOneTissue({
+        vx: (i - 1) * 145 + (Math.random() - 0.5) * 40,
+        vy: -360 - Math.random() * 120,
+        offsetX: (i - 1) * 10,
+        isAuto: false
+      });
+    }
+    return true;
+  }
+
+  function isPointOnAdultHand(px, py) {
+    if (state.hand.mode !== 'APPROACHING' && state.hand.mode !== 'BLOCKING') return false;
+    const hx = state.hand.x;
+    const hy = state.hand.y;
+    const sx = state.hand.startX;
+    const sy = state.hand.startY;
+
+    // 手のひら周辺を大きめに判定（5歳児がアバウトにタップしても確実に当たる）
+    const dx = px - hx;
+    const dy = py - hy;
+    if (dx * dx + dy * dy <= 96 * 96) return true;
+
+    // 腕のライン上をタップしても追い払えるように線分距離判定
+    const vx = sx - hx;
+    const vy = sy - hy;
+    const lenSq = vx * vx + vy * vy;
+    if (lenSq > 1) {
+      const t = Math.max(0, Math.min(1, ((px - hx) * vx + (py - hy) * vy) / lenSq));
+      const projX = hx + vx * t;
+      const projY = hy + vy * t;
+      const distSq = (px - projX) * (px - projX) + (py - projY) * (py - projY);
+      if (distSq <= 68 * 68) return true;
+    }
+    return false;
+  }
+
+  // =========================================================
+  // マルチタッチ＆ドラッグ入力処理（iPad完全対応）
+  // =========================================================
+  const activePointers = new Map();
+
+  function isNearTissueBox(x, y) {
+    return (
+      x >= state.boxX - 155 &&
+      x <= state.boxX + 155 &&
+      y >= state.boxY - 210 &&
+      y <= state.boxY + 55
+    );
+  }
+
+  function handlePointerDown(id, clientX, clientY) {
+    Sound.init();
+    state.idleTime = 0;
+    const p = clientToLogical(clientX, clientY);
+
+    // 1. 大人の手が来ていたら最優先で軽くはたいて追い払う
+    if (isPointOnAdultHand(p.x, p.y)) {
+      swatAdultHand(p.x, p.y);
+      return;
+    }
+
+    // 2. 子猫をタップしたら喜んでハートが出る
+    if (state.kittenUnlocked && state.kitten.appearProgress >= 0.9) {
+      const kx = state.kitten.x;
+      const ky = state.kitten.y - 42;
+      if ((p.x - kx) * (p.x - kx) + (p.y - ky) * (p.y - ky) <= 68 * 68) {
+        state.kitten.happyTimer = 2.6;
+        Sound.playMeow();
+        spawnHeart(kx, ky - 45);
+      }
+    }
+
+    // 3. 扇風機をタップしたら一時的に風力アップ
+    if (state.fanUnlocked) {
+      const fx = state.fan.x;
+      const fy = state.fan.y - 75;
+      if ((p.x - fx) * (p.x - fx) + (p.y - fy) * (p.y - fy) <= 72 * 72) {
+        state.fan.tapBoost = 3.0;
+      }
+    }
+
+    // 4. ティッシュ箱周辺のドラッグ準備
+    const inBox = isNearTissueBox(p.x, p.y);
+    activePointers.set(id, {
+      startX: p.x,
+      startY: p.y,
+      lastX: p.x,
+      lastY: p.y,
+      lastTime: performance.now(),
+      grabbing: inBox,
+      pulledCount: 0
+    });
+
+    if (inBox) {
+      state.standby.pull = Math.max(state.standby.pull, 0.14);
+    }
+  }
+
+  function handlePointerMove(id, clientX, clientY) {
+    const ptr = activePointers.get(id);
+    const p = clientToLogical(clientX, clientY);
+    state.idleTime = 0;
+
+    // スワイプ中に大人の手に触れた場合も追い払える
+    if (isPointOnAdultHand(p.x, p.y)) {
+      swatAdultHand(p.x, p.y);
+    }
+
+    if (!ptr) return;
+
+    const now = performance.now();
+    const dtMs = Math.max(8, now - ptr.lastTime);
+    const vx = ((p.x - ptr.lastX) / dtMs) * 1000;
+    const vy = ((p.y - ptr.lastY) / dtMs) * 1000;
+
+    // 箱の外からスワイプして箱に入った場合もそのまま掴めるようにする
+    if (!ptr.grabbing && isNearTissueBox(p.x, p.y)) {
+      ptr.grabbing = true;
+      ptr.startX = p.x;
+      ptr.startY = p.y;
+    }
+
+    if (ptr.grabbing && state.hand.mode !== 'BLOCKING') {
+      // 指を下に戻したときは新しい引き始め位置として更新（上下シャカシャカ連続抜き対応）
+      if (p.y > ptr.startY) {
+        ptr.startY = p.y;
+        ptr.startX = p.x;
+      }
+
+      const upDist = ptr.startY - p.y;
+      const sideDist = p.x - state.boxX;
+
+      if (upDist > 3) {
+        const progress = Math.min(1, upDist / 44);
+        if (progress > state.standby.pull) {
+          state.standby.pull = progress;
+          Sound.playRustle(Math.abs(vy) * 0.04);
+        }
+        state.standby.pullX = Math.max(-55, Math.min(55, sideDist * 0.45));
+
+        // 十分な距離を上へドラッグ、または素早い上フリックで1枚抜ける！
+        const fastFlick = upDist >= 22 && vy < -520;
+        if (upDist >= 44 || fastFlick) {
+          const launchVx = Math.max(-340, Math.min(340, vx * 0.32 + sideDist * 1.1));
+          const launchVy = Math.max(-620, Math.min(-290, vy * 0.34 - 240));
+          pullOneTissue({
+            vx: launchVx,
+            vy: launchVy,
+            offsetX: state.standby.pullX * 0.25,
+            isAuto: false
+          });
+          ptr.pulledCount++;
+          ptr.startY = p.y;
+          ptr.startX = p.x;
+        }
+      }
+    }
+
+    ptr.lastX = p.x;
+    ptr.lastY = p.y;
+    ptr.lastTime = now;
+  }
+
+  function handlePointerUp(id) {
+    const ptr = activePointers.get(id);
+    if (ptr) {
+      // 軽くちょんと触っただけの場合はティッシュが可愛くぴょこんと揺れる
+      if (ptr.grabbing && ptr.pulledCount === 0 && state.standby.pull > 0.35 && state.hand.mode !== 'BLOCKING') {
+        pullOneTissue({
+          vx: (Math.random() - 0.5) * 90,
+          vy: -330,
+          isAuto: false
+        });
+      }
+      activePointers.delete(id);
+    }
+    if (activePointers.size === 0) {
+      state.standby.pull = 0;
+      state.standby.pullX = 0;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handlePointerDown(e.pointerId, e.clientX, e.clientY);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    handlePointerMove(e.pointerId, e.clientX, e.clientY);
+  }, { passive: false });
+
+  canvas.addEventListener('pointerup', (e) => {
+    e.preventDefault();
+    handlePointerUp(e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointercancel', (e) => {
+    e.preventDefault();
+    handlePointerUp(e.pointerId);
+  }, { passive: false });
+
+  window.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  // =========================================================
+  // 毎フレーム更新ロジック
+  // =========================================================
+  function update(dt) {
+    state.time += dt;
+    state.idleTime += dt;
+
+    // 1. 窓の外の雲・小鳥・日差しの粒子（放置でも常に動く世界）
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      c.x += c.speed * dt;
+      if (c.x > 520) c.x = 70;
+    }
+
+    bird.timer -= dt;
+    if (!bird.active && bird.timer <= 0) {
+      bird.active = true;
+      bird.x = 95;
+      bird.y = 140 + Math.random() * 80;
+    }
+    if (bird.active) {
+      bird.x += 58 * dt;
+      bird.wingPhase += dt * 14;
+      bird.y += Math.sin(bird.wingPhase * 0.5) * 14 * dt;
+      if (bird.x > 480) {
+        bird.active = false;
+        bird.timer = 7 + Math.random() * 9;
+      }
+    }
+
+    for (let i = 0; i < dustMotes.length; i++) {
+      const d = dustMotes[i];
+      d.y += d.speedY * dt;
+      d.x += Math.sin(state.time * 0.9 + d.phase) * 6 * dt;
+      if (d.y < 95) {
+        d.y = 520;
+        d.x = 150 + Math.random() * 360;
+      }
+    }
+
+    // 2. 山の高さに応じたティッシュ箱・扇風機・子猫のリフトアップ（テーブルが埋もれても白い紙の海の上に乗る）
+    const centerPileY = getSmoothedPileY(state.boxX, 12);
+    const targetBoxY = Math.min(state.baseBoxY, centerPileY + 14);
+    state.boxY += (targetBoxY - state.boxY) * Math.min(1, dt * 5);
+
+    // 箱のバネ揺れ
+    state.boxBounceVel += -state.boxBounce * 180 * dt;
+    state.boxBounceVel *= Math.pow(0.06, dt);
+    state.boxBounce += state.boxBounceVel * dt;
+
+    // 待機ティッシュのそよ風揺れ
+    state.standby.swayPhase += dt * (2.2 + state.fan.windPower * 5.5);
+    state.standby.popAnim = Math.min(1, state.standby.popAnim + dt * 7.5);
+    if (activePointers.size === 0) {
+      state.standby.pull *= Math.pow(0.02, dt);
+      state.standby.pullX *= Math.pow(0.02, dt);
+    }
+    const naturalBreeze = Math.sin(state.standby.swayPhase) * 0.16 + Math.sin(state.time * 1.1) * 0.08;
+    const fanPush = state.fan.windPower * (0.42 + Math.sin(state.time * 11) * 0.14);
+    state.standby.tipAngle = naturalBreeze + fanPush;
+
+    // 3. 扇風機の更新（20枚〜）
+    if (state.fanUnlocked) {
+      state.fan.x += (state.fan.targetX - state.fan.x) * Math.min(1, dt * 4.2);
+      const fanPileY = getSmoothedPileY(state.fan.targetX, 10);
+      const targetFanY = Math.min(TABLE_TOP_Y + 6, fanPileY + 16);
+      state.fan.y += (targetFanY - state.fan.y) * Math.min(1, dt * 5);
+
+      if (state.fan.tapBoost > 0) state.fan.tapBoost = Math.max(0, state.fan.tapBoost - dt);
+      const baseWind = state.turboUnlocked ? 1.35 : 0.68;
+      const targetWind = baseWind + (state.fan.tapBoost > 0 ? 0.55 : 0);
+      state.fan.windPower += (targetWind - state.fan.windPower) * Math.min(1, dt * 3.5);
+
+      state.fan.bladeSpeed = 10 + state.fan.windPower * 14;
+      state.fan.bladeAngle += state.fan.bladeSpeed * dt;
+      if (state.turboUnlocked) {
+        state.fan.oscPhase += dt * 2.1;
+      }
+
+      // 風の流線エフェクト生成
+      if (Math.random() < dt * (7 + state.fan.windPower * 10)) {
+        const oscOffset = state.turboUnlocked ? Math.sin(state.fan.oscPhase) * 45 : 0;
+        windLines.push({
+          x: state.fan.x + 56,
+          y: state.fan.y - 82 + (Math.random() - 0.5) * 76 + oscOffset * 0.4,
+          vx: 290 + state.fan.windPower * 220,
+          vy: -35 + oscOffset * 1.1 + (Math.random() - 0.5) * 45,
+          len: 55 + Math.random() * 55,
+          life: 0,
+          maxLife: 0.65 + Math.random() * 0.35
+        });
+      }
+
+      // 扇風機の風による自動ティッシュ放出（大人の手が箱を押さえている最中は一時停止）
+      if (state.hand.mode !== 'BLOCKING') {
+        let fanRate = 1.25; // 20枚時点：約0.8秒に1枚自動で風に乗って舞い上がる
+        if (state.turboUnlocked) {
+          // 100枚以降：どんどん放出が速くなり紙の海へインフレ加速
+          const inflation = Math.min(9.5, (state.totalPulled - 100) * 0.028);
+          fanRate = 4.2 + inflation;
+        }
+        if (state.fan.tapBoost > 0) fanRate *= 1.5;
+
+        state.fan.autoTimer += dt * fanRate;
+        while (state.fan.autoTimer >= 1) {
+          state.fan.autoTimer -= 1;
+          const oscVy = state.turboUnlocked ? Math.sin(state.fan.oscPhase) * 70 : 0;
+          pullOneTissue({
+            vx: 95 + Math.random() * 140,
+            vy: -320 - Math.random() * 150 + oscVy,
+            offsetX: 8,
+            isAuto: true
+          });
+        }
+      }
+
+      // 強風時は積もった山の表面からも時々ティッシュがふわりと舞い上がる視覚演出
+      if (state.turboUnlocked && flyingTissues.length < MAX_FLYING_TISSUES - 15 && Math.random() < dt * 2.8) {
+        const rx = 260 + Math.random() * 680;
+        const ry = getFloorPileY(rx);
+        if (ry < FLOOR_START_Y - 25) {
+          flyingTissues.push({
+            x: rx,
+            y: ry + 4,
+            vx: 90 + Math.random() * 160,
+            vy: -190 - Math.random() * 130,
+            size: 60 + Math.random() * 12,
+            angle: (Math.random() - 0.5) * 0.6,
+            angVel: (Math.random() - 0.5) * 4,
+            flutterPhase: Math.random() * Math.PI * 2,
+            flutterSpeed: 5.5,
+            swayPhase: Math.random() * Math.PI * 2,
+            swayAmp: 80,
+            flipPhase: Math.random() * Math.PI * 2,
+            flipSpeed: 3.2,
+            age: 0,
+            onTable: false,
+            depth: Math.random(),
+            targetY: FLOOR_START_Y,
+            landAngle: (Math.random() - 0.5) * 0.35,
+            foldSeed1: Math.random(),
+            foldSeed2: Math.random()
+          });
+        }
+      }
+    }
+
+    Sound.updateWind(state.fan.windPower, state.time);
+
+    // 4. 子猫の更新（50枚〜 箱からティッシュを掘り出すように自動で抜く）
+    if (state.kittenUnlocked) {
+      state.kitten.appearProgress = Math.min(1, state.kitten.appearProgress + dt * 2.1);
+      const kittenPileY = getSmoothedPileY(state.kitten.x, 9);
+      const targetKittenY = Math.min(TABLE_TOP_Y - 2, kittenPileY + 14);
+      state.kitten.y += (targetKittenY - state.kitten.y) * Math.min(1, dt * 5);
+
+      if (state.kitten.happyTimer > 0) state.kitten.happyTimer = Math.max(0, state.kitten.happyTimer - dt);
+
+      // 瞬きと耳ピクピク
+      state.kitten.blinkTimer -= dt;
+      if (state.kitten.blinkTimer <= 0) {
+        state.kitten.blinking = 0.16;
+        state.kitten.blinkTimer = 2.4 + Math.random() * 3.2;
+      }
+      if (state.kitten.blinking > 0) state.kitten.blinking = Math.max(0, state.kitten.blinking - dt);
+      if (Math.random() < dt * 0.7) state.kitten.earTwitch = 0.22;
+      if (state.kitten.earTwitch > 0) state.kitten.earTwitch = Math.max(0, state.kitten.earTwitch - dt);
+
+      // ご機嫌な時の控えめな鳴き声
+      state.kitten.meowCooldown -= dt;
+      if (state.kitten.meowCooldown <= 0) {
+        state.kitten.meowCooldown = 11 + Math.random() * 10;
+        Sound.playMeow();
+      }
+
+      // 両前足でシャカシャカ掘り出すアニメーションとティッシュ放出の完全同期
+      if (state.kitten.appearProgress >= 0.95) {
+        if (state.hand.mode === 'BLOCKING') {
+          // 大人の手が蓋をしている間は前足で手を「ちょいちょい」と突っつく
+          state.kitten.digPhase += dt * 1.6;
+        } else {
+          let digCyclesPerSec = state.turboUnlocked ? 2.8 : 1.35; // 1サイクルで左右2枚掘り出す
+          if (state.kitten.happyTimer > 0) digCyclesPerSec *= 1.35;
+
+          state.kitten.digPhase += dt * digCyclesPerSec;
+          const halfIndex = Math.floor(state.kitten.digPhase * 2);
+          if (halfIndex !== state.kitten.lastDigHalf) {
+            state.kitten.lastDigHalf = halfIndex;
+            const pawDir = halfIndex % 2 === 0 ? 1 : -1;
+            pullOneTissue({
+              vx: 55 + pawDir * 65 + Math.random() * 85,
+              vy: -360 - Math.random() * 130,
+              offsetX: 12,
+              isAuto: true
+            });
+          }
+        }
+      }
+    }
+
+    // 5. 止めに来る大人の手の更新
+    if (state.totalPulled >= 12) {
+      if (state.hand.mode === 'IDLE') {
+        state.hand.cooldown -= dt;
+        if (state.hand.cooldown <= 0) {
+          startAdultHand();
+        }
+      } else if (state.hand.mode === 'APPROACHING') {
+        state.hand.wagPhase += dt * 9.5;
+        state.hand.progress = Math.min(1, state.hand.progress + dt * 0.30);
+        const ease = 1 - Math.pow(1 - state.hand.progress, 2.2);
+        const targetX = state.boxX;
+        const targetY = state.boxY - 62;
+        state.hand.x = state.hand.startX + (targetX - state.hand.startX) * ease;
+        state.hand.y = state.hand.startY + (targetY - state.hand.startY) * ease + Math.sin(state.hand.wagPhase) * 7;
+
+        if (state.hand.progress >= 1) {
+          state.hand.mode = 'BLOCKING';
+          state.hand.blockTimer = 0;
+        }
+      } else if (state.hand.mode === 'BLOCKING') {
+        state.hand.wagPhase += dt * 4.5;
+        state.hand.x = state.boxX + Math.sin(state.hand.wagPhase) * 3;
+        state.hand.y = state.boxY - 56;
+        state.hand.blockTimer += dt;
+        // 完全放置していても約6秒後には手が満足して自然に帰っていき、放置自動放出が再開する
+        if (state.hand.blockTimer >= 6.0) {
+          state.hand.mode = 'SWATTED';
+          state.hand.swatTime = 0;
+          state.hand.swatStartX = state.hand.x;
+          state.hand.swatStartY = state.hand.y;
+        }
+      } else if (state.hand.mode === 'SWATTED') {
+        state.hand.swatTime += dt;
+        const t = Math.min(1, state.hand.swatTime / 0.48);
+        // バネのようにビヨヨ〜ンとコミカルに引っ込む
+        const backEase = t * t * (2.5 * t - 1.5);
+        const clamped = Math.max(-0.08, backEase);
+        state.hand.x = state.hand.swatStartX + (state.hand.startX - state.hand.swatStartX) * clamped;
+        state.hand.y = state.hand.swatStartY + (state.hand.startY - state.hand.swatStartY) * clamped;
+        if (t >= 1) {
+          state.hand.mode = 'IDLE';
+          state.hand.cooldown = 18 + Math.random() * 12;
+        }
+      }
+    }
+
+    // 6. 空中を舞うティッシュの物理シミュレーション（ふわりと舞うフォーリングリーフ挙動）
+    for (let i = flyingTissues.length - 1; i >= 0; i--) {
+      const t = flyingTissues[i];
+      t.age += dt;
+      t.flutterPhase += t.flutterSpeed * dt;
+      t.flipPhase += t.flipSpeed * dt;
+      t.swayPhase += dt * 3.1;
+
+      // 扇風機の風と部屋を巡る緩やかな上昇渦
+      if (state.fan.windPower > 0.01) {
+        const dxFromFan = t.x - state.fan.x;
+        if (dxFromFan > -40 && dxFromFan < 980) {
+          const distFactor = Math.max(0.25, 1 - dxFromFan / 1050);
+          t.vx += state.fan.windPower * 210 * distFactor * dt;
+          // 部屋の右側でふわっと舞い上がる優しい対流
+          const swirlLift = t.x > 680 ? -55 : -22;
+          t.vy += state.fan.windPower * swirlLift * dt;
+        }
+      }
+
+      // 軽い重力と強い空気抵抗（ひらひらとゆっくり舞い落ちる）
+      t.vy += 175 * dt;
+      const airDrag = Math.pow(0.14, dt);
+      t.vx *= airDrag;
+      if (t.vy > 0) {
+        // 落下時は終端速度がとても遅く、左右スイングで揚力を得る
+        const swayVel = Math.cos(t.swayPhase) * t.swayAmp;
+        t.x += (t.vx + swayVel) * dt;
+        const lift = Math.abs(Math.cos(t.swayPhase)) * 36;
+        t.vy = Math.min(115, t.vy) - lift * dt * 12;
+        t.y += t.vy * dt;
+        t.angle = Math.sin(t.swayPhase) * 0.42 + t.vx * 0.0012;
+      } else {
+        // 上昇中（シュッと抜けた直後）
+        t.vy *= Math.pow(0.22, dt);
+        t.x += t.vx * dt;
+        t.y += t.vy * dt;
+        t.angle += t.angVel * dt;
+      }
+
+      // 画面端からはみ出さないように優しい空気の壁で内側へ戻す
+      const minBoundX = Math.max(-180, visibleMinX + 35);
+      const maxBoundX = Math.min(LW + 180, visibleMaxX - 35);
+      if (t.x < minBoundX) {
+        t.x = minBoundX;
+        t.vx = Math.abs(t.vx) * 0.5 + 40;
+      } else if (t.x > maxBoundX) {
+        t.x = maxBoundX;
+        t.vx = -Math.abs(t.vx) * 0.5 - 40;
+      }
+
+      // 着地高さの計算（テーブルの上、または床から積み上がる山）
+      const floorPileY = getFloorPileY(t.x);
+      // まだ山が低い序盤は床の奥〜手前に広く散らばり、山が高くなるにつれて山の稜線へ積もる
+      const floorDepthOffset = Math.max(0, (floorPileY - 620) / 150) * ((t.depth - 0.45) * 85);
+      let landY = floorPileY + floorDepthOffset;
+
+      if (t.onTable && t.x >= 365 && t.x <= 815 && floorPileY > TABLE_TOP_Y + 5) {
+        landY = TABLE_TOP_Y - 4 + (t.depth - 0.5) * 20;
+      } else {
+        t.onTable = false;
+      }
+      t.targetY = landY;
+
+      // 着地判定
+      if (t.age > 0.28 && t.vy >= -15 && t.y >= landY) {
+        t.y = landY;
+        bakeTissueToPile(t);
+        Sound.playLand();
+        flyingTissues.splice(i, 1);
+      }
+    }
+
+    // 7. 風の流線・パーティクルの更新
+    for (let i = windLines.length - 1; i >= 0; i--) {
+      const w = windLines[i];
+      w.life += dt;
+      w.x += w.vx * dt;
+      w.y += w.vy * dt;
+      if (w.life >= w.maxLife) windLines.splice(i, 1);
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life += dt;
+      if (pt.type === 'star' || pt.type === 'heart') {
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        if (pt.type === 'star') {
+          pt.vy += 210 * dt;
+          pt.rot += pt.rotSpd * dt;
+        }
+      }
+      if (pt.life >= pt.maxLife) particles.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // 描画ヘルパー関数
+  // =========================================================
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function drawStar(c, x, y, r, rot, color, alpha) {
+    c.save();
+    c.globalAlpha = alpha;
+    c.translate(x, y);
+    c.rotate(rot);
+    c.fillStyle = color;
+    c.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a1 = (i * Math.PI * 2) / 5 - Math.PI * 0.5;
+      const a2 = a1 + Math.PI / 5;
+      if (i === 0) c.moveTo(Math.cos(a1) * r, Math.sin(a1) * r);
+      else c.lineTo(Math.cos(a1) * r, Math.sin(a1) * r);
+      c.lineTo(Math.cos(a2) * r * 0.45, Math.sin(a2) * r * 0.45);
+    }
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function drawHeart(c, x, y, size, color, alpha) {
+    c.save();
+    c.globalAlpha = alpha;
+    c.translate(x, y);
+    c.fillStyle = color;
+    c.beginPath();
+    c.moveTo(0, size * 0.35);
+    c.bezierCurveTo(-size, -size * 0.35, -size * 0.5, -size * 1.1, 0, -size * 0.45);
+    c.bezierCurveTo(size * 0.5, -size * 1.1, size, -size * 0.35, 0, size * 0.35);
+    c.fill();
+    c.restore();
+  }
+
+  // =========================================================
+  // シーン描画（絵本のような温かみのあるリビング）
+  // =========================================================
+  function drawBackgroundRoom() {
+    const leftX = visibleMinX;
+    const rightX = visibleMaxX;
+    const topY = visibleMinY;
+    const botY = visibleMaxY;
+    const wallBottom = 638;
+
+    // 壁紙（温かいクリームベージュ＋優しいストライプ）
+    ctx.fillStyle = '#F6EFE2';
+    ctx.fillRect(leftX, topY, rightX - leftX, wallBottom - topY);
+
+    ctx.fillStyle = 'rgba(235, 223, 204, 0.45)';
+    const firstStripe = Math.floor(leftX / 64) * 64;
+    for (let sx = firstStripe; sx < rightX; sx += 64) {
+      ctx.fillRect(sx, topY, 26, wallBottom - topY);
+    }
+
+    // 腰壁と巾木
+    ctx.fillStyle = '#EFE3D0';
+    ctx.fillRect(leftX, 520, rightX - leftX, wallBottom - 520);
+    ctx.fillStyle = '#E2D0B5';
+    ctx.fillRect(leftX, 514, rightX - leftX, 10);
+    ctx.fillStyle = '#E5D5BE';
+    ctx.fillRect(leftX, wallBottom - 16, rightX - leftX, 16);
+
+    // フローリング床
+    const floorGrad = ctx.createLinearGradient(0, wallBottom, 0, botY);
+    floorGrad.addColorStop(0, '#DBA977');
+    floorGrad.addColorStop(1, '#C6915E');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(leftX, wallBottom, rightX - leftX, botY - wallBottom);
+
+    // 床の木目ライン
+    ctx.strokeStyle = 'rgba(155, 104, 58, 0.22)';
+    ctx.lineWidth = 2;
+    const plankYs = [668, 704, 746, 792];
+    for (let i = 0; i < plankYs.length; i++) {
+      ctx.beginPath();
+      ctx.moveTo(leftX, plankYs[i]);
+      ctx.lineTo(rightX, plankYs[i]);
+      ctx.stroke();
+    }
+
+    // 大きな窓と外の風景（雲・小鳥・緑の丘）
+    const wx = 140, wy = 82, ww = 300, wh = 295;
+    ctx.save();
+    roundRectPath(ctx, wx, wy, ww, wh, 14);
+    ctx.clip();
+
+    // 青空
+    const skyGrad = ctx.createLinearGradient(0, wy, 0, wy + wh);
+    skyGrad.addColorStop(0, '#A8DEF5');
+    skyGrad.addColorStop(0.75, '#DDF3FC');
+    skyGrad.addColorStop(1, '#F2FAFD');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(wx, wy, ww, wh);
+
+    // 流れる雲
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.scale, c.scale);
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.arc(20, -6, 26, 0, Math.PI * 2);
+      ctx.arc(44, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 窓の向こうを飛ぶ小鳥
+    if (bird.active) {
+      const wingY = Math.sin(bird.wingPhase) * 7;
+      ctx.strokeStyle = '#5B87A8';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bird.x - 9, bird.y - wingY);
+      ctx.quadraticCurveTo(bird.x - 3, bird.y - 6, bird.x, bird.y);
+      ctx.quadraticCurveTo(bird.x + 3, bird.y - 6, bird.x + 9, bird.y - wingY);
+      ctx.stroke();
+    }
+
+    // 遠くの緑の丘と揺れる木々
+    const treeSway = Math.sin(state.time * 1.3) * 3;
+    ctx.fillStyle = '#A4D49C';
+    ctx.beginPath();
+    ctx.moveTo(wx, wy + wh);
+    ctx.quadraticCurveTo(wx + 90, wy + wh - 68, wx + 200, wy + wh - 42);
+    ctx.quadraticCurveTo(wx + 260, wy + wh - 62, wx + ww, wy + wh - 35);
+    ctx.lineTo(wx + ww, wy + wh);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#86C184';
+    ctx.beginPath();
+    ctx.arc(wx + 62 + treeSway, wy + wh - 36, 36, 0, Math.PI * 2);
+    ctx.arc(wx + 248 + treeSway * 0.8, wy + wh - 28, 32, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 窓の十字フレーム
+    ctx.strokeStyle = '#FFFDF9';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(wx + ww * 0.5, wy);
+    ctx.lineTo(wx + ww * 0.5, wy + wh);
+    ctx.moveTo(wx, wy + wh * 0.52);
+    ctx.lineTo(wx + ww, wy + wh * 0.52);
+    ctx.stroke();
+    ctx.restore();
+
+    // 窓の外枠と窓台
+    ctx.strokeStyle = '#FFFDF9';
+    ctx.lineWidth = 13;
+    roundRectPath(ctx, wx, wy, ww, wh, 14);
+    ctx.stroke();
+
+    ctx.fillStyle = '#EAE0D0';
+    roundRectPath(ctx, wx - 18, wy + wh - 2, ww + 36, 18, 8);
+    ctx.fill();
+
+    // 窓から差し込む柔らかい日差しと光の粒
+    const sunGrad = ctx.createLinearGradient(wx + 40, wy + 50, wx + 360, 580);
+    sunGrad.addColorStop(0, 'rgba(255, 252, 232, 0.24)');
+    sunGrad.addColorStop(1, 'rgba(255, 252, 232, 0.0)');
+    ctx.fillStyle = sunGrad;
+    ctx.beginPath();
+    ctx.moveTo(wx + 15, wy + 20);
+    ctx.lineTo(wx + ww - 15, wy + 20);
+    ctx.lineTo(wx + ww + 170, 590);
+    ctx.lineTo(wx + 95, 590);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 250, 224, 0.65)';
+    for (let i = 0; i < dustMotes.length; i++) {
+      const d = dustMotes[i];
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // そよ風で常に優しく揺れるカーテン（放置でも変化が続く）
+    const breeze = Math.sin(state.time * 1.55) * 9 + Math.sin(state.time * 2.7) * 4 + state.fan.windPower * 12;
+
+    // カーテンレール
+    ctx.strokeStyle = '#C6A37E';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(wx - 34, wy - 12);
+    ctx.lineTo(wx + ww + 34, wy - 12);
+    ctx.stroke();
+
+    // 半透明レースカーテン（内側）
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+    ctx.beginPath();
+    ctx.moveTo(wx + 8, wy - 8);
+    ctx.lineTo(wx + 74, wy - 8);
+    ctx.bezierCurveTo(wx + 70 + breeze * 0.6, wy + 130, wx + 82 + breeze * 1.2, wy + 240, wx + 58 + breeze * 1.4, wy + wh + 22);
+    ctx.lineTo(wx + 4 + breeze * 0.8, wy + wh + 18);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(wx + ww - 74, wy - 8);
+    ctx.lineTo(wx + ww - 8, wy - 8);
+    ctx.bezierCurveTo(wx + ww - 4 + breeze * 0.7, wy + 130, wx + ww + 4 + breeze, wy + 240, wx + ww - 6 + breeze * 1.1, wy + wh + 18);
+    ctx.lineTo(wx + ww - 58 + breeze * 1.3, wy + wh + 22);
+    ctx.bezierCurveTo(wx + ww - 74 + breeze, wy + 230, wx + ww - 68 + breeze * 0.5, wy + 120, wx + ww - 74, wy - 8);
+    ctx.closePath();
+    ctx.fill();
+
+    // コーラルピンクのドレープカーテン（両サイド）
+    ctx.fillStyle = '#F3B6A7';
+    // 左カーテン
+    ctx.beginPath();
+    ctx.moveTo(wx - 24, wy - 10);
+    ctx.lineTo(wx + 42, wy - 10);
+    ctx.bezierCurveTo(wx + 34 + breeze * 0.4, wy + 130, wx + 48 + breeze * 0.9, wy + 250, wx + 36 + breeze * 1.1, wy + wh + 34);
+    ctx.quadraticCurveTo(wx + 4 + breeze * 0.8, wy + wh + 44, wx - 26 + breeze * 0.6, wy + wh + 32);
+    ctx.bezierCurveTo(wx - 28 + breeze * 0.3, wy + 220, wx - 26, wy + 110, wx - 24, wy - 10);
+    ctx.closePath();
+    ctx.fill();
+
+    // 右カーテン
+    ctx.beginPath();
+    ctx.moveTo(wx + ww - 42, wy - 10);
+    ctx.lineTo(wx + ww + 24, wy - 10);
+    ctx.bezierCurveTo(wx + ww + 26 + breeze * 0.3, wy + 120, wx + ww + 30 + breeze * 0.6, wy + 230, wx + ww + 26 + breeze * 0.8, wy + wh + 32);
+    ctx.quadraticCurveTo(wx + ww - 4 + breeze * 0.9, wy + wh + 44, wx + ww - 36 + breeze * 1.1, wy + wh + 34);
+    ctx.bezierCurveTo(wx + ww - 46 + breeze * 0.8, wy + 240, wx + ww - 34 + breeze * 0.4, wy + 120, wx + ww - 42, wy - 10);
+    ctx.closePath();
+    ctx.fill();
+
+    // 壁掛け振り子時計（針と振り子が常にリアルタイムで動く）
+    const cx = 590, cy = 148;
+    // 振り子
+    const pendAngle = Math.sin(state.time * Math.PI * 1.8) * 0.28;
+    ctx.save();
+    ctx.translate(cx, cy + 36);
+    ctx.rotate(pendAngle);
+    ctx.strokeStyle = '#C59B6D';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 48);
+    ctx.stroke();
+    ctx.fillStyle = '#EBB85E';
+    ctx.beginPath();
+    ctx.arc(0, 50, 12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 時計本体
+    ctx.fillStyle = 'rgba(160, 130, 95, 0.16)';
+    ctx.beginPath();
+    ctx.arc(cx + 3, cy + 5, 52, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#D5A26F';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 52, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#FFFDF8';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 43, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 12個の丸い目盛り（数字を使わない優しいデザイン）
+    ctx.fillStyle = '#C99B6B';
+    for (let i = 0; i < 12; i++) {
+      const a = (i * Math.PI) / 6;
+      const r = i % 3 === 0 ? 3.5 : 2.2;
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * 34, cy + Math.sin(a) * 34, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const nowDate = new Date();
+    const sec = nowDate.getSeconds() + nowDate.getMilliseconds() / 1000;
+    const min = nowDate.getMinutes() + sec / 60;
+    const hr = (nowDate.getHours() % 12) + min / 60;
+
+    const hrAng = (hr / 12) * Math.PI * 2 - Math.PI * 0.5;
+    const minAng = (min / 60) * Math.PI * 2 - Math.PI * 0.5;
+    const secAng = (sec / 60) * Math.PI * 2 - Math.PI * 0.5;
+
+    ctx.lineCap = 'round';
+    // 時針
+    ctx.strokeStyle = '#7A5B3E';
+    ctx.lineWidth = 4.2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(hrAng) * 20, cy + Math.sin(hrAng) * 20);
+    ctx.stroke();
+
+    // 分針
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(minAng) * 29, cy + Math.sin(minAng) * 29);
+    ctx.stroke();
+
+    // 秒針
+    ctx.strokeStyle = '#E87A6D';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(secAng) * 32, cy + Math.sin(secAng) * 32);
+    ctx.stroke();
+
+    ctx.fillStyle = '#7A5B3E';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 壁の小さな絵フレーム（お花と太陽のイラスト、文字なし）
+    roundRectPath(ctx, 760, 140, 88, 102, 10);
+    ctx.fillStyle = '#E4BA8C';
+    ctx.fill();
+    roundRectPath(ctx, 769, 149, 70, 84, 6);
+    ctx.fillStyle = '#FFFDF8';
+    ctx.fill();
+    // 花の絵
+    ctx.strokeStyle = '#88C48B';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(804, 224);
+    ctx.quadraticCurveTo(798, 202, 804, 185);
+    ctx.stroke();
+    ctx.fillStyle = '#FFA3A3';
+    for (let i = 0; i < 5; i++) {
+      const a = (i * Math.PI * 2) / 5;
+      ctx.beginPath();
+      ctx.arc(804 + Math.cos(a) * 11, 182 + Math.sin(a) * 11, 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#FFE073';
+    ctx.beginPath();
+    ctx.arc(804, 182, 7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 奥の家具（ティッシュの山が高くなるにつれて少しずつ埋もれていく！）
+  function drawBackFurniture() {
+    // 1. 床の丸いパステルグリーンラグ
+    ctx.fillStyle = '#9BC6A3';
+    ctx.beginPath();
+    ctx.ellipse(590, 725, 390, 74, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#B5D8BC';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.ellipse(590, 725, 355, 60, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 2. 観葉植物（左奥）
+    const px = 100, py = 648;
+    const leafSway = Math.sin(state.time * 1.4) * 0.04 + state.fan.windPower * 0.06;
+    const leaves = [
+      { ang: -0.65, len: 88, w: 26, col: '#6BAF76' },
+      { ang: -0.25, len: 108, w: 30, col: '#7CC287' },
+      { ang: 0.22, len: 102, w: 29, col: '#65A870' },
+      { ang: 0.62, len: 84, w: 25, col: '#84C98F' }
+    ];
+    for (let i = 0; i < leaves.length; i++) {
+      const lf = leaves[i];
+      ctx.save();
+      ctx.translate(px, py - 58);
+      ctx.rotate(lf.ang + leafSway * (1 + i * 0.2));
+      ctx.strokeStyle = '#558F5E';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -lf.len * 0.6);
+      ctx.stroke();
+
+      ctx.fillStyle = lf.col;
+      ctx.beginPath();
+      ctx.ellipse(0, -lf.len * 0.72, lf.w, lf.len * 0.38, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    // 植木鉢
+    ctx.fillStyle = '#D98B6C';
+    ctx.beginPath();
+    ctx.moveTo(px - 36, py - 58);
+    ctx.lineTo(px + 36, py - 58);
+    ctx.lineTo(px + 26, py);
+    ctx.lineTo(px - 26, py);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#E59A7B';
+    roundRectPath(ctx, px - 41, py - 68, 82, 14, 6);
+    ctx.fill();
+
+    // 3. ふかふかのマスタードソファ（右奥）
+    const sx = 720, sy = 445, sw = 320, sh = 200;
+    // ソファの木の脚
+    ctx.fillStyle = '#A7794E';
+    roundRectPath(ctx, sx + 24, sy + sh - 18, 16, 28, 5);
+    ctx.fill();
+    roundRectPath(ctx, sx + sw - 40, sy + sh - 18, 16, 28, 5);
+    ctx.fill();
+
+    // 背もたれ
+    ctx.fillStyle = '#E3AB4C';
+    roundRectPath(ctx, sx + 16, sy, sw - 32, 130, 34);
+    ctx.fill();
+
+    // 左右の肘掛け
+    ctx.fillStyle = '#DDA142';
+    roundRectPath(ctx, sx, sy + 56, 46, 128, 22);
+    ctx.fill();
+    roundRectPath(ctx, sx + sw - 46, sy + 56, 46, 128, 22);
+    ctx.fill();
+
+    // 座面
+    ctx.fillStyle = '#F0BC5E';
+    roundRectPath(ctx, sx + 32, sy + 106, sw - 64, 76, 20);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(185, 125, 35, 0.25)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(sx + sw * 0.5, sy + 110);
+    ctx.lineTo(sx + sw * 0.5, sy + 178);
+    ctx.stroke();
+
+    // クッション2つ
+    ctx.save();
+    ctx.translate(sx + 88, sy + 88);
+    ctx.rotate(-0.14);
+    ctx.fillStyle = '#8ECAE6';
+    roundRectPath(ctx, -34, -34, 68, 64, 16);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(sx + sw - 92, sy + 90);
+    ctx.rotate(0.16);
+    ctx.fillStyle = '#F6A6B2';
+    roundRectPath(ctx, -34, -34, 68, 64, 16);
+    ctx.fill();
+    ctx.restore();
+
+    // 4. フロアランプ（右端）
+    const lx = 1090, ly = 650;
+    ctx.fillStyle = '#B8895C';
+    ctx.beginPath();
+    ctx.ellipse(lx, ly, 34, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#B8895C';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.lineTo(lx, 365);
+    ctx.stroke();
+
+    // ランプの優しい光と揺れる引き紐
+    const lampGlow = ctx.createRadialGradient(lx, 375, 10, lx, 390, 120);
+    lampGlow.addColorStop(0, 'rgba(255, 234, 175, 0.45)');
+    lampGlow.addColorStop(1, 'rgba(255, 234, 175, 0)');
+    ctx.fillStyle = lampGlow;
+    ctx.beginPath();
+    ctx.arc(lx, 390, 120, 0, Math.PI * 2);
+    ctx.fill();
+
+    const cordAngle = Math.sin(state.time * 2.1) * 0.1 + state.fan.windPower * 0.12;
+    ctx.save();
+    ctx.translate(lx - 16, 370);
+    ctx.rotate(cordAngle);
+    ctx.strokeStyle = '#C99B6B';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 36);
+    ctx.stroke();
+    ctx.fillStyle = '#E89B7E';
+    ctx.beginPath();
+    ctx.arc(0, 38, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // シェード
+    ctx.fillStyle = '#FFE3A8';
+    ctx.beginPath();
+    ctx.moveTo(lx - 32, 305);
+    ctx.lineTo(lx + 32, 305);
+    ctx.lineTo(lx + 50, 372);
+    ctx.lineTo(lx - 50, 372);
+    ctx.closePath();
+    ctx.fill();
+
+    // 5. 床の小さな積み木とスリッパ（序盤のティッシュで最初に埋もれる可愛い目印）
+    // 積み木（左下床）
+    ctx.fillStyle = '#F28B82';
+    roundRectPath(ctx, 240, 690, 28, 28, 4);
+    ctx.fill();
+    ctx.fillStyle = '#7CC6FE';
+    roundRectPath(ctx, 270, 690, 28, 28, 4);
+    ctx.fill();
+    ctx.fillStyle = '#FFD166';
+    ctx.beginPath();
+    ctx.moveTo(246, 690);
+    ctx.lineTo(292, 690);
+    ctx.lineTo(269, 664);
+    ctx.closePath();
+    ctx.fill();
+
+    // スリッパ（右下床）
+    ctx.fillStyle = '#F7B2BD';
+    ctx.beginPath();
+    ctx.ellipse(915, 712, 24, 13, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(962, 716, 24, 13, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FFF7F8';
+    ctx.beginPath();
+    ctx.ellipse(909, 710, 12, 9, -0.2, 0, Math.PI * 2);
+    ctx.ellipse(956, 714, 12, 9, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // リビングのテーブル
+  function drawTable() {
+    // テーブル下の落ち影
+    ctx.fillStyle = 'rgba(130, 92, 54, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(590, 760, 265, 28, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 奥の脚
+    ctx.fillStyle = '#9E6E43';
+    roundRectPath(ctx, 405, 600, 22, 138, 8);
+    ctx.fill();
+    roundRectPath(ctx, 753, 600, 22, 138, 8);
+    ctx.fill();
+
+    // 手前の脚
+    ctx.fillStyle = '#B58050';
+    roundRectPath(ctx, 372, 608, 26, 158, 10);
+    ctx.fill();
+    roundRectPath(ctx, 782, 608, 26, 158, 10);
+    ctx.fill();
+
+    // 天板の厚み（側面）
+    ctx.fillStyle = '#A97445';
+    ctx.beginPath();
+    ctx.moveTo(332, 594);
+    ctx.lineTo(848, 594);
+    ctx.quadraticCurveTo(858, 616, 836, 618);
+    ctx.lineTo(344, 618);
+    ctx.quadraticCurveTo(322, 616, 332, 594);
+    ctx.closePath();
+    ctx.fill();
+
+    // 天板上面
+    const topGrad = ctx.createLinearGradient(0, 562, 0, 606);
+    topGrad.addColorStop(0, '#D49E6A');
+    topGrad.addColorStop(1, '#C48B56');
+    ctx.fillStyle = topGrad;
+    ctx.beginPath();
+    ctx.moveTo(366, 566);
+    ctx.lineTo(814, 566);
+    ctx.quadraticCurveTo(856, 568, 848, 596);
+    ctx.quadraticCurveTo(842, 604, 822, 604);
+    ctx.lineTo(358, 604);
+    ctx.quadraticCurveTo(338, 604, 332, 596);
+    ctx.quadraticCurveTo(324, 568, 366, 566);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // 積もったティッシュの山（焼き込みレイヤー＋そよ風で揺れる表面の端）
+  function drawTissuePile() {
+    ctx.drawImage(pileCanvas, -PILE_OX, -PILE_OY);
+
+    // 積もった山の表面でそよ風や扇風機の風に揺れるティッシュの端っこ
+    for (let i = 0; i < surfaceFlutters.length; i++) {
+      const sf = surfaceFlutters[i];
+      if (!sf.active) continue;
+      const lx = sf.col * 10 - PILE_OX;
+      const ly = pileHeights[sf.col];
+      if (ly >= FLOOR_START_Y - 8) continue;
+
+      const wave = Math.sin(state.time * (2.2 + state.fan.windPower * 4) + sf.phase) * (0.14 + state.fan.windPower * 0.22);
+      ctx.save();
+      ctx.translate(lx, ly + 6);
+      ctx.rotate(sf.tilt + wave + state.fan.windPower * 0.25);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.beginPath();
+      ctx.moveTo(-sf.size * 0.6, 4);
+      ctx.quadraticCurveTo(-sf.size * 0.15, -sf.size * 0.7, sf.size * 0.55, -sf.size * 0.2);
+      ctx.quadraticCurveTo(sf.size * 0.2, 6, -sf.size * 0.6, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 扇風機の描画（20枚で登場）
+  function drawFan() {
+    if (!state.fanUnlocked) return;
+    const fx = state.fan.x;
+    const fy = state.fan.y;
+    const headY = fy - 86;
+    const oscTilt = state.turboUnlocked ? Math.sin(state.fan.oscPhase) * 0.16 : 0;
+
+    ctx.save();
+    ctx.translate(fx, fy);
+
+    // 山に埋もれている時は足元にふわふわのティッシュクッションを描いて馴染ませる
+    if (fy < TABLE_TOP_Y - 2) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 62, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 土台と支柱
+    ctx.fillStyle = 'rgba(130, 145, 165, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 48, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#73BFE0';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 44, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#FF9E8A';
+    ctx.beginPath();
+    ctx.arc(-14, -1, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FFE066';
+    ctx.beginPath();
+    ctx.arc(2, -1, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#8ED0EC';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -4);
+    ctx.lineTo(0, -78);
+    ctx.stroke();
+
+    // 首振りヘッド
+    ctx.save();
+    ctx.translate(4, -86);
+    ctx.rotate(oscTilt);
+
+    // モーター後部
+    ctx.fillStyle = '#62B2D6';
+    roundRectPath(ctx, -34, -22, 34, 44, 16);
+    ctx.fill();
+
+    // ガード背景
+    ctx.fillStyle = 'rgba(225, 246, 255, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(14, 0, 38, 52, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 回転する羽根（3枚）
+    ctx.save();
+    ctx.translate(14, 0);
+    ctx.scale(0.72, 1);
+    ctx.rotate(state.fan.bladeAngle);
+    ctx.fillStyle = 'rgba(105, 195, 235, 0.78)';
+    for (let i = 0; i < 3; i++) {
+      ctx.save();
+      ctx.rotate((i * Math.PI * 2) / 3);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(22, -18, 42, -8);
+      ctx.quadraticCurveTo(46, 12, 18, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 中心キャップ
+    ctx.fillStyle = '#FFE066';
+    ctx.beginPath();
+    ctx.ellipse(16, 0, 8, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ガードの網線と外枠
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 6;
+      ctx.beginPath();
+      ctx.moveTo(14 + Math.cos(a) * 36, Math.sin(a) * 50);
+      ctx.lineTo(14 - Math.cos(a) * 36, -Math.sin(a) * 50);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#73BFE0';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.ellipse(14, 0, 38, 52, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 風になびく小さな黄色いリボン（風量がひと目でわかる）
+    const ribWave = Math.sin(state.time * 16) * 7;
+    ctx.strokeStyle = '#FFD166';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(46, -16);
+    ctx.quadraticCurveTo(68, -22 + ribWave, 86 + state.fan.windPower * 14, -14 - ribWave * 0.7);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+
+    // 風の流線描画
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 0; i < windLines.length; i++) {
+      const w = windLines[i];
+      const p = w.life / w.maxLife;
+      const alpha = Math.sin(p * Math.PI) * 0.48;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(w.x, w.y);
+      ctx.quadraticCurveTo(w.x + w.len * 0.5, w.y - 7, w.x + w.len, w.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ティッシュ箱と、口から出ているティッシュの描画
+  function drawTissueBox() {
+    const bx = state.boxX;
+    const by = state.boxY + state.boxBounce * 0.14;
+    const squashX = 1 - state.boxBounce * 0.0022;
+    const squashY = 1 + state.boxBounce * 0.0028;
+
+    ctx.save();
+    ctx.translate(bx, by);
+
+    // 山の上に浮き上がっている時は箱の底周りにふわふわティッシュを描いて自然に接地させる
+    if (state.boxY < state.baseBoxY - 3) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 132, 22, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(120, 85, 50, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 122, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.scale(squashX, squashY);
+
+    // 箱の前面（パステルミントブルー＋可愛い北欧フラワー柄）
+    const boxW = 224;
+    const boxH = 66;
+    ctx.fillStyle = '#89C9DF';
+    roundRectPath(ctx, -boxW * 0.5, -boxH, boxW, boxH, 14);
+    ctx.fill();
+
+    // 前面の優しい波ラインとお花模様
+    ctx.save();
+    roundRectPath(ctx, -boxW * 0.5, -boxH, boxW, boxH, 14);
+    ctx.clip();
+
+    ctx.fillStyle = '#A6DCEB';
+    ctx.beginPath();
+    ctx.moveTo(-boxW * 0.5, -boxH * 0.42);
+    ctx.quadraticCurveTo(-boxW * 0.25, -boxH * 0.65, 0, -boxH * 0.42);
+    ctx.quadraticCurveTo(boxW * 0.25, -boxH * 0.2, boxW * 0.5, -boxH * 0.45);
+    ctx.lineTo(boxW * 0.5, 0);
+    ctx.lineTo(-boxW * 0.5, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    const flowerXs = [-72, 0, 72];
+    for (let i = 0; i < flowerXs.length; i++) {
+      const fx = flowerXs[i];
+      const fy = -32 + (i === 1 ? 4 : -3);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      for (let k = 0; k < 5; k++) {
+        const a = (k * Math.PI * 2) / 5;
+        ctx.beginPath();
+        ctx.arc(fx + Math.cos(a) * 8, fy + Math.sin(a) * 8, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#FFE07D';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 箱の上面（立体台形）
+    ctx.fillStyle = '#BCE6F2';
+    ctx.beginPath();
+    ctx.moveTo(-boxW * 0.5 + 6, -boxH + 4);
+    ctx.lineTo(-boxW * 0.43, -boxH - 26);
+    ctx.lineTo(boxW * 0.43, -boxH - 26);
+    ctx.lineTo(boxW * 0.5 - 6, -boxH + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // 取り出し口のスリット（奥）
+    const slitY = -boxH - 11;
+    ctx.fillStyle = '#53889C';
+    ctx.beginPath();
+    ctx.ellipse(0, slitY, 64, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
+    ctx.beginPath();
+    ctx.ellipse(0, slitY, 60, 7, 0, 0, Math.PI);
+    ctx.fill();
+
+    // 口から顔を出している待機ティッシュ（そよ風で揺れ、上へドラッグするとニュッと伸びる）
+    if (state.hand.mode !== 'BLOCKING') {
+      const pop = state.standby.popAnim;
+      const pull = state.standby.pull;
+      const h = (56 + pull * 68) * (0.35 + 0.65 * pop);
+      const swayX = Math.sin(state.standby.tipAngle) * 24 + state.standby.pullX;
+      const flutter = Math.sin(state.standby.swayPhase * 1.4) * (5 + state.fan.windPower * 7);
+
+      const tGrad = ctx.createLinearGradient(0, slitY - h, 0, slitY);
+      tGrad.addColorStop(0, '#FFFFFF');
+      tGrad.addColorStop(0.7, '#F7FAFE');
+      tGrad.addColorStop(1, '#DCE5F0');
+      ctx.fillStyle = tGrad;
+
+      ctx.beginPath();
+      ctx.moveTo(-26, slitY + 1);
+      ctx.bezierCurveTo(
+        -34 + swayX * 0.3,
+        slitY - h * 0.45,
+        -52 + swayX + flutter,
+        slitY - h * 0.85,
+        -42 + swayX + flutter,
+        slitY - h
+      );
+      ctx.quadraticCurveTo(
+        swayX,
+        slitY - h - 14 - pull * 10,
+        46 + swayX - flutter * 0.6,
+        slitY - h + 4
+      );
+      ctx.bezierCurveTo(
+        52 + swayX * 0.8,
+        slitY - h * 0.75,
+        34 + swayX * 0.3,
+        slitY - h * 0.4,
+        26,
+        slitY + 1
+      );
+      ctx.closePath();
+      ctx.fill();
+
+      // ティッシュの柔らかいドレープひだ線
+      ctx.strokeStyle = 'rgba(202, 214, 230, 0.65)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-6, slitY);
+      ctx.quadraticCurveTo(-8 + swayX * 0.5, slitY - h * 0.5, -12 + swayX, slitY - h * 0.86);
+      ctx.moveTo(8, slitY);
+      ctx.quadraticCurveTo(12 + swayX * 0.5, slitY - h * 0.5, 16 + swayX, slitY - h * 0.82);
+      ctx.stroke();
+    }
+
+    // スリット手前のビニール縁ハイライト
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, slitY + 1, 64, 10, 0, 0.12 * Math.PI, 0.88 * Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // 子猫の描画（50枚で登場し、箱からティッシュをシャカシャカ掘り出す！）
+  function drawKitten() {
+    if (!state.kittenUnlocked) return;
+    const p = state.kitten.appearProgress;
+    // 右からぴょこんと放物線で飛び乗る登場アニメ
+    const jumpArc = p < 1 ? -Math.sin(p * Math.PI) * 95 : 0;
+    const kx = state.kitten.x + (1 - p) * 260;
+    const ky = state.kitten.y + jumpArc;
+
+    ctx.save();
+    ctx.translate(kx, ky);
+
+    // 山に埋もれかけている時の足元のふわふわティッシュ
+    if (state.kitten.y < TABLE_TOP_Y - 5 && p >= 1) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 68, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ゆらゆら揺れるしましま尻尾
+    const tailAngle = Math.sin(state.time * (3.6 + (state.turboUnlocked ? 2.5 : 0))) * 0.32;
+    ctx.save();
+    ctx.translate(38, -14);
+    ctx.rotate(0.45 + tailAngle);
+    ctx.strokeStyle = '#F3A857';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(28, -18, 22, -52);
+    ctx.stroke();
+    ctx.strokeStyle = '#D98234';
+    ctx.lineWidth = 14;
+    ctx.setLineDash([6, 10]);
+    ctx.beginPath();
+    ctx.moveTo(4, -6);
+    ctx.quadraticCurveTo(26, -20, 22, -48);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // まるっこい胴体（箱の方へ少し身を乗り出している）
+    ctx.fillStyle = '#F7B469';
+    ctx.beginPath();
+    ctx.ellipse(4, -28, 42, 33, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // お腹の白いふわふわ毛
+    ctx.fillStyle = '#FFF9F0';
+    ctx.beginPath();
+    ctx.ellipse(-10, -24, 24, 22, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 後ろ足（ちょこんと座っている）
+    ctx.fillStyle = '#FFF9F0';
+    ctx.beginPath();
+    ctx.ellipse(22, -4, 18, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 頭
+    const headBob = Math.sin(state.kitten.digPhase * Math.PI * 2) * 3.5;
+    ctx.save();
+    ctx.translate(-14, -70 + headBob);
+    ctx.rotate(-0.08);
+
+    // 左耳・右耳
+    const twitch = state.kitten.earTwitch > 0 ? 0.16 : 0;
+    // 奥の耳
+    ctx.save();
+    ctx.translate(-20, -22);
+    ctx.rotate(-0.35 - twitch);
+    ctx.fillStyle = '#F3A857';
+    ctx.beginPath();
+    ctx.moveTo(-12, 8);
+    ctx.lineTo(0, -22);
+    ctx.lineTo(14, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#F9B5AC';
+    ctx.beginPath();
+    ctx.moveTo(-7, 5);
+    ctx.lineTo(0, -14);
+    ctx.lineTo(8, 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 手前の耳
+    ctx.save();
+    ctx.translate(20, -22);
+    ctx.rotate(0.32 + twitch);
+    ctx.fillStyle = '#F3A857';
+    ctx.beginPath();
+    ctx.moveTo(-14, 6);
+    ctx.lineTo(0, -22);
+    ctx.lineTo(12, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#F9B5AC';
+    ctx.beginPath();
+    ctx.moveTo(-8, 4);
+    ctx.lineTo(0, -14);
+    ctx.lineTo(7, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 丸い顔
+    ctx.fillStyle = '#F9BC73';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 36, 31, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // おでこの茶トラ模様
+    ctx.strokeStyle = '#DC8838';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -28);
+    ctx.lineTo(0, -17);
+    ctx.moveTo(-8, -26);
+    ctx.lineTo(-6, -18);
+    ctx.moveTo(8, -26);
+    ctx.lineTo(6, -18);
+    ctx.stroke();
+
+    // 口周りの白いマズルとほんのりピンクのほっぺ
+    ctx.fillStyle = '#FFF9F0';
+    ctx.beginPath();
+    ctx.ellipse(-4, 9, 18, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 145, 155, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(-22, 7, 7, 4.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(15, 7, 7, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 瞳（ご機嫌時・100枚以降はニコニコ目やキラキラ瞳）
+    const isHappySmile = state.kitten.happyTimer > 0;
+    if (state.kitten.blinking > 0 || isHappySmile) {
+      ctx.strokeStyle = '#4A3525';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(-15, -1, 6, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(9, -1, 6, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#422E20';
+      ctx.beginPath();
+      ctx.arc(-15, -2, 6.2, 0, Math.PI * 2);
+      ctx.arc(9, -2, 6.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(-17, -4, 2.3, 0, Math.PI * 2);
+      ctx.arc(7, -4, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      if (state.turboUnlocked) {
+        ctx.beginPath();
+        ctx.arc(-13, 0, 1.3, 0, Math.PI * 2);
+        ctx.arc(11, 0, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ピンクの鼻とω口
+    ctx.fillStyle = '#F28B94';
+    ctx.beginPath();
+    ctx.arc(-3, 5, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#6E4F3A';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(-3, 8);
+    ctx.quadraticCurveTo(-7, 13, -11, 10);
+    ctx.moveTo(-3, 8);
+    ctx.quadraticCurveTo(1, 13, 5, 10);
+    ctx.stroke();
+
+    // ヒゲ
+    ctx.strokeStyle = 'rgba(130, 105, 85, 0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-26, 4); ctx.lineTo(-39, 1);
+    ctx.moveTo(-26, 9); ctx.lineTo(-40, 10);
+    ctx.moveTo(20, 4); ctx.lineTo(33, 1);
+    ctx.moveTo(20, 9); ctx.lineTo(34, 10);
+    ctx.stroke();
+
+    ctx.restore(); // 頭終わり
+
+    // 両前足（ティッシュ箱の口に向かって交互にシャカシャカ掘り出す！）
+    const slitTargetX = (state.boxX + 34) - kx;
+    const slitTargetY = (state.boxY - 76) - ky;
+    const phaseA = state.kitten.digPhase * Math.PI * 2;
+    const phaseB = phaseA + Math.PI;
+
+    function drawDiggingPaw(ph, baseYOffset) {
+      const reach = (Math.sin(ph) + 1) * 0.5; // 0..1
+      const lift = Math.max(0, Math.cos(ph)) * -24;
+      const px = -24 + (slitTargetX + 24) * (0.35 + reach * 0.65);
+      const py = -36 + baseYOffset + (slitTargetY + 36) * reach + lift;
+
+      ctx.strokeStyle = '#F7B469';
+      ctx.lineWidth = 15;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-16, -34 + baseYOffset);
+      ctx.quadraticCurveTo((px - 16) * 0.5, py - 8, px, py);
+      ctx.stroke();
+
+      // 白い靴下模様の手先
+      ctx.fillStyle = '#FFF9F0';
+      ctx.beginPath();
+      ctx.arc(px, py, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#F6A5AE';
+      ctx.beginPath();
+      ctx.arc(px - 3, py + 1, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    drawDiggingPaw(phaseB, -4);
+    drawDiggingPaw(phaseA, 5);
+
+    ctx.restore();
+  }
+
+  // 空中をひらひら舞うティッシュの描画
+  function drawFlyingTissues() {
+    for (let i = 0; i < flyingTissues.length; i++) {
+      const t = flyingTissues[i];
+      const w = t.size;
+      const flipScale = 0.42 + 0.58 * Math.abs(Math.cos(t.flipPhase));
+      const h = t.size * 0.68 * flipScale;
+      const f1 = Math.sin(t.flutterPhase) * 9;
+      const f2 = Math.cos(t.flutterPhase * 1.3) * 7;
+
+      ctx.save();
+      ctx.translate(t.x, t.y);
+      ctx.rotate(t.angle);
+
+      // 空中のほんのり透ける柔らかい白い紙の質感
+      const grad = ctx.createLinearGradient(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+      grad.addColorStop(0.6, 'rgba(248, 251, 255, 0.94)');
+      grad.addColorStop(1, 'rgba(229, 236, 246, 0.92)');
+      ctx.fillStyle = grad;
+
+      ctx.beginPath();
+      ctx.moveTo(-w * 0.52, -h * 0.35 + f1 * 0.5);
+      ctx.quadraticCurveTo(0, -h * 0.62 - f2, w * 0.52, -h * 0.32 - f1 * 0.4);
+      ctx.quadraticCurveTo(w * 0.62 + f2 * 0.3, h * 0.1, w * 0.44, h * 0.46 + f1 * 0.5);
+      ctx.quadraticCurveTo(0, h * 0.32 + f2, -w * 0.46, h * 0.48 - f1 * 0.4);
+      ctx.quadraticCurveTo(-w * 0.58 - f2 * 0.3, h * 0.05, -w * 0.52, -h * 0.35 + f1 * 0.5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(208, 218, 232, 0.5)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  // 止めに来る大人の手の描画（コミカルで優しい絵本調、文字なし）
+  function drawAdultHand() {
+    if (state.hand.mode === 'IDLE') return;
+
+    const hx = state.hand.x;
+    const hy = state.hand.y;
+    const sx = state.hand.startX;
+    const sy = state.hand.startY;
+    const ang = Math.atan2(hy - sy, hx - sx);
+
+    ctx.save();
+
+    // はたかれて引っ込む時のコミカルなぷるぷる振動
+    let wobbleX = 0;
+    let wobbleY = 0;
+    if (state.hand.mode === 'SWATTED') {
+      wobbleX = Math.sin(state.hand.swatTime * 48) * 14;
+      wobbleY = Math.cos(state.hand.swatTime * 42) * 10;
+    }
+
+    const tipX = hx + wobbleX;
+    const tipY = hy + wobbleY;
+
+    // パステルグリーンの柔らかいセーターの袖
+    ctx.strokeStyle = '#7EC4A8';
+    ctx.lineWidth = 54;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(
+      (sx + tipX) * 0.5,
+      (sy + tipY) * 0.5 - 18,
+      tipX - Math.cos(ang) * 32,
+      tipY - Math.sin(ang) * 32
+    );
+    ctx.stroke();
+
+    // 袖口の白いリブ
+    ctx.save();
+    ctx.translate(tipX - Math.cos(ang) * 30, tipY - Math.sin(ang) * 30);
+    ctx.rotate(ang);
+    ctx.fillStyle = '#F5FAF7';
+    roundRectPath(ctx, -12, -30, 22, 60, 9);
+    ctx.fill();
+    ctx.restore();
+
+    // ぷっくり丸くて優しい大人の手
+    ctx.save();
+    ctx.translate(tipX, tipY);
+    const wagRot = state.hand.mode === 'APPROACHING'
+      ? Math.sin(state.hand.wagPhase) * 0.24
+      : state.hand.mode === 'SWATTED'
+      ? Math.sin(state.hand.swatTime * 35) * 0.5
+      : 0;
+    ctx.rotate(ang + wagRot);
+
+    ctx.fillStyle = '#FAD3B8';
+    // 手のひら
+    ctx.beginPath();
+    ctx.ellipse(4, 0, 30, 25, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (state.hand.mode === 'BLOCKING') {
+      // 箱の口を「ぽんっ」と優しく押さえている手のひらポーズ
+      for (let i = -1; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.ellipse(26, i * 10 - 4, 16, 7, 0.06 * i, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.ellipse(10, 22, 13, 8, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 人差し指を立てて「チッチッチ（もうおしまい〜）」とコミカルに振るポーズ
+      ctx.beginPath();
+      roundRectPath(ctx, 14, -12, 34, 15, 7.5);
+      ctx.fill();
+      // 他の丸めた指
+      ctx.beginPath();
+      ctx.arc(22, 7, 8, 0, Math.PI * 2);
+      ctx.arc(19, 16, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      // 親指
+      ctx.beginPath();
+      ctx.ellipse(12, -19, 12, 7.5, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 文字なしの可愛い絵吹き出し（ティッシュ1枚＋優しいバツ印で『もうおしまい』を表現）
+    if (state.hand.mode === 'APPROACHING' || state.hand.mode === 'BLOCKING') {
+      const bx = tipX + (state.hand.side === 'right' ? -72 : 72);
+      const by = Math.max(70, tipY - 68 + Math.sin(state.time * 4) * 4);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+      ctx.beginPath();
+      ctx.arc(bx, by, 32, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#E8C5A5';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // 小さなティッシュ絵アイコン
+      ctx.fillStyle = '#89C9DF';
+      roundRectPath(ctx, bx - 14, by + 2, 28, 12, 4);
+      ctx.fill();
+      ctx.fillStyle = '#EBF3FA';
+      ctx.beginPath();
+      ctx.moveTo(bx - 8, by + 3);
+      ctx.quadraticCurveTo(bx, by - 16, bx + 9, by - 8);
+      ctx.lineTo(bx + 7, by + 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // 優しいコーラル色の「×」マーク
+      ctx.strokeStyle = '#F27D72';
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx - 12, by - 13);
+      ctx.lineTo(bx + 12, by + 11);
+      ctx.moveTo(bx + 12, by - 13);
+      ctx.lineTo(bx - 12, by + 11);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // パーティクルと、最初だけの文字なしジェスチャー案内（上へドラッグする指アイコン）
+  function drawEffectsAndGuide() {
+    for (let i = 0; i < particles.length; i++) {
+      const pt = particles[i];
+      const p = pt.life / pt.maxLife;
+      const alpha = Math.max(0, 1 - p);
+
+      if (pt.type === 'star') {
+        drawStar(ctx, pt.x, pt.y, pt.size * (1 - p * 0.3), pt.rot, pt.color, alpha);
+      } else if (pt.type === 'heart') {
+        drawHeart(ctx, pt.x, pt.y, pt.size, pt.color, alpha);
+      } else if (pt.type === 'ring') {
+        ctx.save();
+        ctx.strokeStyle = pt.color;
+        ctx.globalAlpha = alpha * 0.85;
+        ctx.lineWidth = 5 * (1 - p);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size + (pt.maxSize - pt.size) * p, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // まだ2枚未満しか抜いていない時だけ、文字を使わず半透明の優しい指アイコンで「上へスーッ」を見せる
+    if (state.totalPulled < 2 && activePointers.size === 0) {
+      const cycle = (state.time * 0.85) % 1;
+      const alpha = Math.sin(cycle * Math.PI) * 0.72;
+      const gx = state.boxX + 18;
+      const gy = state.boxY - 72 - cycle * 95;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // 上向きの柔らかい軌跡ライン
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([10, 10]);
+      ctx.beginPath();
+      ctx.moveTo(gx, state.boxY - 68);
+      ctx.lineTo(gx, gy + 12);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 小さなぷっくり指アイコン
+      ctx.translate(gx, gy);
+      ctx.rotate(-0.25);
+      ctx.fillStyle = '#FFFDF9';
+      ctx.strokeStyle = '#C9A887';
+      ctx.lineWidth = 3;
+      roundRectPath(ctx, -8, -18, 16, 28, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 12, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#F6EFE2';
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawBackgroundRoom();
+    drawBackFurniture();
+    drawTable();
+    drawTissuePile();
+    drawFan();
+    drawTissueBox();
+    drawKitten();
+    drawFlyingTissues();
+    drawAdultHand();
+    drawEffectsAndGuide();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // メインループ
+  // =========================================================
+  let lastTimestamp = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
