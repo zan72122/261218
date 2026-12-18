@@ -99,5 +99,18 @@
 <script src="js/scene.js"></script>
 <script src="js/album.js"></script>
 <script src="js/game.js"></script>
+<!-- lyria4-bgm -->
+<script>
+(function(){
+ var GAIN=0.16, FADE=1000;
+ var a=document.createElement('audio'); a.src='lyria.mp3'; a.loop=true; a.preload='auto'; a.volume=0;
+ document.body.appendChild(a);
+ var started=false;
+ function start(){ if(started) return; started=true; var p=a.play(); if(p&&p.catch)p.catch(function(){started=false;});
+   var t0=Date.now(); var iv=setInterval(function(){ var k=(Date.now()-t0)/FADE; if(k>=1){a.volume=GAIN; clearInterval(iv);} else a.volume=GAIN*k; },50); }
+ window.addEventListener('pointerdown', start, {once:false});
+ document.addEventListener('visibilitychange', function(){ if(document.hidden){ a.pause(); } else if(started){ a.play().catch(function(){}); } });
+})();
+</script>
 </body>
 </html>
